@@ -58,6 +58,11 @@ class Store(context: Context) {
         prefs.edit().clear().putString(KEY_LOGIN, login.value).apply()
     }
 
+    fun save(result: SyncResult) = when (result) {
+        is SyncResult.Synced -> saveSuccess(result.history, Instant.now())
+        is SyncResult.Failed -> saveFailure(result.reason)
+    }
+
     fun saveFailure(reason: String) {
         prefs.edit().putString(KEY_FAILURE, reason).apply()
     }

@@ -96,14 +96,18 @@ object Ripple {
         }
     }
 
-    /** Fast then slow, like a ripple on water. */
-    private fun easeOut(t: Float) = 1f - (1f - t) * (1f - t)
+    /**
+     * Fast then slower, like a ripple on water, but never to a stop: a pure
+     * ease-out leaves the last frames nearly identical, which reads as a stall.
+     */
+    private fun easeOut(t: Float) = 0.4f * t + 0.6f * (1f - (1f - t) * (1f - t))
 
+    // Both rings start just short of the tap and end just past the farthest cell, so no frame is spent idle.
     private fun wipeRadius(scene: Scene.Wiping, reach: Float) =
-        -1f + (reach + HOT_WIDTH + 2f) * easeOut(scene.progress.coerceIn(0f, 1f))
+        -0.5f + (reach + HOT_WIDTH + 1f) * easeOut(scene.progress.coerceIn(0f, 1f))
 
     private fun revealRadius(scene: Scene.Revealing, reach: Float) =
-        -1f + (reach + HOT_WIDTH + SETTLE_WIDTH + 1f) * easeOut(scene.progress.coerceIn(0f, 1f))
+        -0.5f + (reach + HOT_WIDTH + SETTLE_WIDTH + 0.5f) * easeOut(scene.progress.coerceIn(0f, 1f))
 
     private fun sonarPhase(scene: Scene.Waiting) = (scene.elapsedMs % SONAR_PERIOD_MS) / SONAR_PERIOD_MS.toFloat()
 }

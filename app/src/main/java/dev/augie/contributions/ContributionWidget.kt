@@ -42,14 +42,9 @@ class ContributionWidget : AppWidgetProvider() {
                 log.mark("tap received")
                 val zone = intent.getIntExtra(EXTRA_ZONE, -1)
                 val tap = if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER
-                // Start moving now with the wipe's first frames; the worker, once WorkManager starts it, carries on.
-                val opening = Refresh.wipe(tap).take(Refresh.TAP_FRAMES)
-                val prepared = prepareAll(context, Motion.Strip(opening, Refresh.FRAME_MS, Refresh.HOLD_FRAMES))
-                log.mark("tap strip drawn (${opening.size} frames)")
-                prepared.publish()
-                log.mark("tap strip sent")
-                val openingEndsAt = SystemClock.elapsedRealtime() + opening.size * Refresh.FRAME_MS
-                Refresh.now(context, tap, wipeFrom = opening.size, wipeDueAt = openingEndsAt, log = log)
+                // The whole refresh runs here, kept alive past onReceive; see TapRefresh for why not WorkManager.
+                val pending = goAsync()
+                TapRefresh.start(context.applicationContext, tap, log) { pending.finish() }
             }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
@@ -94,6 +89,11 @@ class ContributionWidget : AppWidgetProvider() {
         private enum class Shape { Row, Stacked }
 
         fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) = prepareAll(context, motion).publish()
+
+        /** Refreshes as if the widget's center were tapped: the same animated path as a real tap. */
+        fun tapCenter(context: Context) {
+            context.sendBroadcast(Intent(context, ContributionWidget::class.java).setAction(ACTION_REFRESH))
+        }
 
         /** Draws every widget's update for [motion] without sending it, so drawing can run ahead of when it's due. */
         fun prepareAll(context: Context, motion: Motion): Prepared {

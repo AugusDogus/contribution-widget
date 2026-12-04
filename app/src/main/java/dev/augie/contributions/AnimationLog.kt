@@ -16,14 +16,17 @@ import android.view.Display
 class AnimationLog(val tappedAt: Long, initial: String = "") {
     private val text = StringBuilder(initial)
 
+    /** Safe from any thread: fetches mark from their own. */
+    @Synchronized
     fun mark(event: String) {
         text.append("+").append(SystemClock.elapsedRealtime() - tappedAt).append("ms ").append(event).append('\n')
     }
 
+    @Synchronized
     override fun toString() = text.toString()
 
     fun save(context: Context) {
-        prefs(context).edit().putString(KEY_LAST, header(context) + text).apply()
+        prefs(context).edit().putString(KEY_LAST, header(context) + toString()).apply()
     }
 
     companion object {
