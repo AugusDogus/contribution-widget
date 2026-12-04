@@ -26,7 +26,15 @@ object Graph {
     /** Room past the outermost cells for today's ring, which sits 1dp outside its cell. */
     private const val EDGE_DP = 1.5f
 
-    fun draw(history: History, today: LocalDate, width: Int, height: Int, density: Float): Bitmap {
+    /** Cells [dither] hides draw blank, so the grid keeps its shape mid-animation. */
+    fun draw(
+        history: History,
+        today: LocalDate,
+        width: Int,
+        height: Int,
+        density: Float,
+        dither: Dither = Dither.FULL,
+    ): Bitmap {
         val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
@@ -66,7 +74,7 @@ object Graph {
                 val x = left + week * pitch
                 val y = top + weekday * pitch
                 rect.set(x, y, x + cell, y + cell)
-                val shade = shading.of(count)
+                val shade = if (dither.shows(week, weekday)) shading.of(count) else Shade.None
                 if (shade == Shade.Fourth) canvas.drawRoundRect(rect, radius, radius, glow)
                 fill.color = Palette.cell(shade)
                 canvas.drawRoundRect(rect, radius, radius, fill)

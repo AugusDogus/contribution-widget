@@ -36,7 +36,7 @@ class ContributionWidget : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ACTION_REFRESH -> Refresh.now(context)
+            ACTION_REFRESH -> Refresh.now(context, animate = true)
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
                 renderAll(context)
@@ -55,19 +55,19 @@ class ContributionWidget : AppWidgetProvider() {
 
         private enum class Shape { Row, Stacked }
 
-        fun renderAll(context: Context) {
+        fun renderAll(context: Context, dither: Dither = Dither.FULL) {
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
-            render(context, manager, ids)
+            render(context, manager, ids, dither)
         }
 
-        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, dither: Dither = Dither.FULL) {
             if (ids.isEmpty()) return
             val store = Store(context)
             val history = store.history()
             val status = store.status()
             val now = ZonedDateTime.now(ZoneId.systemDefault())
-            for (id in ids) manager.updateAppWidget(id, views(context, manager, id, history, status, now))
+            for (id in ids) manager.updateAppWidget(id, views(context, manager, id, history, status, now, dither))
         }
 
         private fun views(
@@ -77,6 +77,7 @@ class ContributionWidget : AppWidgetProvider() {
             history: History,
             status: SyncStatus,
             now: ZonedDateTime,
+            dither: Dither,
         ): RemoteViews {
             val res = context.resources
             val density = res.displayMetrics.density
@@ -130,7 +131,7 @@ class ContributionWidget : AppWidgetProvider() {
             if (history.earliest != null && graphWidth >= 1f && graphHeight >= 1f) {
                 views.setImageViewBitmap(
                     R.id.graph,
-                    Graph.draw(history, today, graphWidth.toInt(), graphHeight.toInt(), density),
+                    Graph.draw(history, today, graphWidth.toInt(), graphHeight.toInt(), density, dither),
                 )
             }
 
