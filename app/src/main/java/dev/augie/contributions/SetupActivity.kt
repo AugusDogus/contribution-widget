@@ -104,8 +104,9 @@ class SetupActivity : Activity() {
     private fun finishWith(login: GitHubLogin) {
         Store(this).setLogin(login)
         Refresh.schedule(this)
-        ContributionWidget.renderAll(this)
-        Refresh.now(this)
+        // The first load plays sonar from the widget's center until the grid ripples in.
+        ContributionWidget.renderAll(this, ContributionWidget.Motion.Still(Scene.Waiting(TapPoint.CENTER, 0)))
+        Refresh.now(this, TapPoint.CENTER)
         setResult(RESULT_OK, result())
         if (!fromWidget()) Toast.makeText(this, "Showing ${login.value}'s contributions", Toast.LENGTH_SHORT).show()
         finish()

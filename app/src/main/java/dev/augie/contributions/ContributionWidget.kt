@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -40,9 +39,10 @@ class ContributionWidget : AppWidgetProvider() {
             ACTION_REFRESH -> {
                 val zone = intent.getIntExtra(EXTRA_ZONE, -1)
                 val tap = if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER
-                // Answer the touch now; the refresh itself waits for WorkManager to start.
-                renderAll(context, Motion.Still(Scene.Wiping(tap, Refresh.FIRST_WIPE_PROGRESS)))
-                Refresh.now(context, tap)
+                // Start moving now with the wipe's first frames; the worker, once WorkManager starts it, carries on.
+                val opening = Refresh.wipe(tap).take(Refresh.TAP_FRAMES)
+                renderAll(context, Motion.Strip(opening, Refresh.FRAME_MS, Refresh.HOLD_FRAMES))
+                Refresh.now(context, tap, wipeFrom = opening.size)
             }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
@@ -113,7 +113,7 @@ class ContributionWidget : AppWidgetProvider() {
             val status = store.status()
             val now = ZonedDateTime.now(ZoneId.systemDefault())
             for (id in ids) {
-                val views = if (login == null) setupViews(context, manager, id) else views(context, manager, id, history, status, now, motion)
+                val views = if (login == null) setupViews(context, manager, id) else views(context, manager, id, login, history, status, now, motion)
                 manager.updateAppWidget(id, views)
             }
         }
@@ -191,6 +191,7 @@ class ContributionWidget : AppWidgetProvider() {
             context: Context,
             manager: AppWidgetManager,
             id: Int,
+            login: GitHubLogin,
             history: History,
             status: SyncStatus,
             now: ZonedDateTime,
@@ -205,7 +206,7 @@ class ContributionWidget : AppWidgetProvider() {
             // A row has no spare line, so with data on screen its notice takes today's second line.
             val foldNotice = shape == Shape.Row && history.earliest != null
             if (history.earliest == null) {
-                views.setTextViewText(R.id.streak, muted(context, "Activity"))
+                views.setTextViewText(R.id.streak, muted(context, login.value))
                 views.setTextViewText(R.id.today, "")
             } else {
                 val progress = history.progress(today)
@@ -222,12 +223,12 @@ class ContributionWidget : AppWidgetProvider() {
             // The slot gets a fresh child every update: a new strip must start flipping from its first frame.
             views.removeAllViews(R.id.graph_slot)
             val box = Box.of(context, manager, id, noticeShown = separateNotice != null)
-            if (history.earliest != null && box.graphWidth >= 1f && box.graphHeight >= 1f) {
+            // With no data yet the grid still animates (an empty dot track) while the first load runs.
+            val animating = motion !is Motion.Still || motion.scene != Scene.Rest
+            if ((history.earliest != null || animating) && box.graphWidth >= 1f && box.graphHeight >= 1f) {
                 val placement = Graph.Placement(box.widgetWidth, box.widgetHeight, box.graphLeft, box.graphTop)
-                val draw = { scene: Scene ->
-                    Graph.draw(history, today, box.graphWidth.toInt(), box.graphHeight.toInt(), density, scene, placement)
-                }
-                views.addView(R.id.graph_slot, graphViews(context, motion, draw))
+                val painter = Graph.Painter(history, today, box.graphWidth.toInt(), box.graphHeight.toInt(), density, placement)
+                views.addView(R.id.graph_slot, graphViews(context, motion, painter))
             }
 
             // The whole widget refreshes from its center (what TalkBack activates); each tap zone, from itself.
@@ -236,14 +237,14 @@ class ContributionWidget : AppWidgetProvider() {
             return views
         }
 
-        private fun graphViews(context: Context, motion: Motion, draw: (Scene) -> Bitmap): RemoteViews =
+        private fun graphViews(context: Context, motion: Motion, painter: Graph.Painter): RemoteViews =
             when (motion) {
                 is Motion.Still -> RemoteViews(context.packageName, R.layout.graph_still).apply {
-                    setImageViewBitmap(R.id.graph, draw(motion.scene))
+                    setImageViewBitmap(R.id.graph, painter.draw(motion.scene))
                 }
                 is Motion.Strip -> RemoteViews(context.packageName, R.layout.graph_frames).apply {
                     setInt(R.id.frames, "setFlipInterval", motion.intervalMs)
-                    val frames = motion.scenes.map(draw)
+                    val frames = FramePool.map(motion.scenes, painter::draw)
                     // Repeats reuse one Bitmap, which the update's bitmap cache stores once.
                     val held = frames + List(motion.hold) { frames.last() }
                     for (bitmap in held) {

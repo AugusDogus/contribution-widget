@@ -24,18 +24,38 @@ object Refresh {
     private const val PERIODIC = "refresh-periodic"
     private const val NOW = "refresh-now"
 
-    /** Frames in the wipe; the widget draws the first itself the moment it's tapped. */
+    /** Frames in the wipe, at [FRAME_MS] apiece. */
     const val WIPE_FRAMES = 15
-    const val FIRST_WIPE_PROGRESS = 1f / WIPE_FRAMES
+
+    /** The first wipe frames, which the widget pushes itself the moment it's tapped. */
+    const val TAP_FRAMES = 3
+
+    /** About 30fps, kept by the launcher's own clock rather than by update round trips. */
+    const val FRAME_MS = 33
+
+    /**
+     * Times each strip's last frame repeats, as slack for the next strip to
+     * land before this one wraps back to its start. Repeats share one bitmap.
+     */
+    const val HOLD_FRAMES = 8
+
+    fun wipe(tap: TapPoint): List<Scene> = List(WIPE_FRAMES) { Scene.Wiping(tap, (it + 1f) / WIPE_FRAMES) }
 
     fun schedule(context: Context) {
         val request = PeriodicWorkRequestBuilder<RefreshWorker>(30, TimeUnit.MINUTES).build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP, request)
     }
 
-    /** With a [tap], plays the ripple from it while fetching: someone is watching. */
-    fun now(context: Context, tap: TapPoint? = null) {
-        val input = if (tap == null) workDataOf() else workDataOf(RefreshWorker.KEY_TAP_X to tap.x, RefreshWorker.KEY_TAP_Y to tap.y)
+    /**
+     * With a [tap], plays the ripple from it while fetching: someone is
+     * watching. [wipeFrom] skips wipe frames already on screen.
+     */
+    fun now(context: Context, tap: TapPoint? = null, wipeFrom: Int = 0) {
+        val input = if (tap == null) {
+            workDataOf()
+        } else {
+            workDataOf(RefreshWorker.KEY_TAP_X to tap.x, RefreshWorker.KEY_TAP_Y to tap.y, RefreshWorker.KEY_WIPE_FROM to wipeFrom)
+        }
         val request = OneTimeWorkRequestBuilder<RefreshWorker>().setInputData(input).build()
         WorkManager.getInstance(context).enqueueUniqueWork(NOW, ExistingWorkPolicy.KEEP, request)
     }
@@ -63,7 +83,15 @@ class RefreshWorker(context: Context, params: WorkerParameters) : Worker(context
         } else {
             null
         }
-        if (tap != null) wipeWhile(sync, tap)
+        when {
+            tap == null -> Unit
+            // Nothing on screen to wipe yet: go straight to the sonar while the first load runs.
+            store.history().earliest == null -> waitWhile(sync, tap)
+            else -> {
+                playOnce(Refresh.wipe(tap).drop(inputData.getInt(KEY_WIPE_FROM, 0)))
+                waitWhile(sync, tap)
+            }
+        }
         when (val result = sync.get()) {
             is SyncResult.Synced -> store.saveSuccess(result.history, Instant.now())
             is SyncResult.Failed -> store.saveFailure(result.reason)
@@ -74,13 +102,11 @@ class RefreshWorker(context: Context, params: WorkerParameters) : Worker(context
         return Result.success()
     }
 
-    /** Ripples the old grid away from [tap], then lets sonar loop from it until [sync] finishes. */
-    private fun wipeWhile(sync: FutureTask<*>, tap: TapPoint) {
-        val capacity = ContributionWidget.stripCapacity(applicationContext)
-        playOnce(List(Refresh.WIPE_FRAMES) { Scene.Wiping(tap, (it + 1f) / Refresh.WIPE_FRAMES) }, capacity)
+    /** Lets sonar loop from [tap] until [sync] finishes. */
+    private fun waitWhile(sync: FutureTask<*>, tap: TapPoint) {
         if (sync.isDone) return
         // One looping strip: the launcher replays it on its own until the next update.
-        val loop = SONAR_FRAMES.coerceAtMost(capacity)
+        val loop = SONAR_FRAMES.coerceAtMost(ContributionWidget.stripCapacity(applicationContext))
         val period = Ripple.SONAR_PERIOD_MS
         val sonar = List(loop) { Scene.Waiting(tap, it * period / loop) }
         ContributionWidget.renderAll(applicationContext, ContributionWidget.Motion.Strip(sonar, (period / loop).toInt(), hold = 0))
@@ -92,34 +118,42 @@ class RefreshWorker(context: Context, params: WorkerParameters) : Worker(context
 
     /** Ripples the fresh grid in from [tap]; the caller draws the final resting frame. */
     private fun reveal(tap: TapPoint) {
-        val capacity = ContributionWidget.stripCapacity(applicationContext)
-        playOnce(List(REVEAL_FRAMES) { Scene.Revealing(tap, it / REVEAL_FRAMES.toFloat()) }, capacity)
+        playOnce(List(REVEAL_FRAMES) { Scene.Revealing(tap, it / REVEAL_FRAMES.toFloat()) })
     }
 
     /**
-     * Plays [scenes] once at [FRAME_MS] apiece, as strips of at most
-     * [capacity] frames. Each strip is pushed when the last should end, less
-     * the time drawing this one took, so strips land back to back; each holds
-     * its last frame a little longer in case the next is late.
+     * Plays [scenes] once at [Refresh.FRAME_MS] apiece, as back-to-back
+     * strips. The first strip is short so motion starts at once; later ones are
+     * as long as the launcher's bitmap cap allows, each drawn while the one
+     * before it plays.
      */
-    private fun playOnce(scenes: List<Scene>, capacity: Int) {
-        for (strip in scenes.chunked(capacity)) {
+    private fun playOnce(scenes: List<Scene>) {
+        val capacity = ContributionWidget.stripCapacity(applicationContext)
+        var rest = scenes
+        var size = FIRST_STRIP.coerceAtMost(capacity)
+        while (rest.isNotEmpty()) {
+            val strip = rest.take(size)
+            rest = rest.drop(size)
+            size = capacity
             val start = SystemClock.uptimeMillis()
-            ContributionWidget.renderAll(applicationContext, ContributionWidget.Motion.Strip(strip, FRAME_MS.toInt(), HOLD_FRAMES))
+            ContributionWidget.renderAll(
+                applicationContext,
+                ContributionWidget.Motion.Strip(strip, Refresh.FRAME_MS, Refresh.HOLD_FRAMES),
+            )
+            // Drawing the next strip takes about as long as drawing this one did, so start it that much early.
             val drawing = SystemClock.uptimeMillis() - start
-            SystemClock.sleep((strip.size * FRAME_MS - drawing).coerceAtLeast(0L))
+            SystemClock.sleep((strip.size * Refresh.FRAME_MS - drawing).coerceAtLeast(0L))
         }
     }
 
     companion object {
         const val KEY_TAP_X = "tapX"
         const val KEY_TAP_Y = "tapY"
+        const val KEY_WIPE_FROM = "wipeFrom"
 
-        /** About 30fps, kept by the launcher's own clock rather than by update round trips. */
-        private const val FRAME_MS = 33L
         private const val REVEAL_FRAMES = 30
         private const val SONAR_FRAMES = 16
-        private const val HOLD_FRAMES = 8
+        private const val FIRST_STRIP = 6
         private const val POLL_MS = 50L
         /** Past this the fetch is probably timing out; stop animating and just wait. */
         private const val MAX_WAIT_MS = 12_000L

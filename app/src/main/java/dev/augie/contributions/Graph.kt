@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import java.time.LocalDate
 import java.time.format.TextStyle
@@ -16,6 +18,10 @@ import kotlin.math.min
 /**
  * The contribution grid, drawn to fill a widget-sized bitmap. Weeks are
  * columns (Sunday on top) ending with this week, as many as fit the width.
+ *
+ * A [Painter] holds everything that's the same from frame to frame, so an
+ * animation strip pays for layout, shading and glow once and each frame only
+ * draws. Painters are immutable; frames can be drawn on several threads.
  */
 object Graph {
     /** Gap as a share of the pitch, from augie.gg's 8px cells on a 10.5px pitch. */
@@ -30,96 +36,10 @@ object Graph {
     /** Dots per cell side when a cell draws as dither. */
     private const val DOTS = 4
 
-    /** [scene] is a frame of the tap ripple, placed by [placement]; [Scene.Rest] draws the plain grid. */
-    fun draw(
-        history: History,
-        today: LocalDate,
-        width: Int,
-        height: Int,
-        density: Float,
-        scene: Scene = Scene.Rest,
-        placement: Placement? = null,
-    ): Bitmap {
-        val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
+    private const val TRACK_DENSITY = 0.25f
 
-        val edge = EDGE_DP * density
-        val innerWidth = width - 2 * edge
-        val innerHeight = height - 2 * edge
-        val band = if (height >= MIN_HEIGHT_FOR_LABELS_DP * density) LABEL_BAND_DP * density else 0f
-        // Seven rows span six pitches plus one cell.
-        val pitch = min((innerHeight - band) / (7 - GAP_RATIO), MAX_PITCH_DP * density)
-        val gap = pitch * GAP_RATIO
-        val cell = pitch - gap
-        val weeks = floor((innerWidth + gap) / pitch).toInt().coerceAtLeast(1)
-        val gridWidth = weeks * pitch - gap
-        val left = (width - gridWidth) / 2f
-        // Labels and cells stay together, centered in whatever height is left over.
-        val top = band + (height - band - (7 * pitch - gap)) / 2f
-        val gridHeight = 7 * pitch - gap
-
-        val thisSunday = today.minusDays((today.dayOfWeek.value % 7).toLong())
-        val firstSunday = thisSunday.minusWeeks((weeks - 1).toLong())
-        val shading = Shading((0L until 365L).map { history.count(today.minusDays(it)) ?: 0 })
-        val pending = (history.count(today) ?: 0) == 0
-
-        // The tap in this bitmap's pixels. It can sit outside the bitmap (a tap on the stats).
-        val tap = scene.tap
-        val originX = if (tap != null && placement != null) placement.x(tap) else width / 2f
-        val originY = if (tap != null && placement != null) placement.y(tap) else height / 2f
-        val reach = listOf(left to top, left + gridWidth to top, left to top + gridHeight, left + gridWidth to top + gridHeight)
-            .maxOf { (x, y) -> hypot(x - originX, y - originY) } / pitch
-
-        val ring = Ripple.ring(scene, reach)
-        if (ring != null) drawRing(canvas, ring, originX, originY, pitch)
-        if (scene is Scene.Wiping && scene.progress < TAP_FLASH) drawTapFlash(canvas, scene.progress, originX, originY, density)
-
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-        val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Palette.ACCENT
-            alpha = 128
-            maskFilter = BlurMaskFilter(cell * 0.35f, BlurMaskFilter.Blur.NORMAL)
-        }
-        val dots = Paint()
-        val radius = cell * 0.25f
-        val rect = RectF()
-
-        for (week in 0 until weeks) {
-            for (weekday in 0 until 7) {
-                val date = firstSunday.plusDays(week * 7L + weekday)
-                if (date.isAfter(today)) continue
-                val count = history.count(date) ?: continue
-                val x = left + week * pitch
-                val y = top + weekday * pitch
-                rect.set(x, y, x + cell, y + cell)
-                val shade = shading.of(count)
-                val distance = hypot(x + cell / 2 - originX, y + cell / 2 - originY) / pitch
-                when (val look = Ripple.look(scene, distance, reach)) {
-                    Look.Settled -> {
-                        if (shade == Shade.Fourth) canvas.drawRoundRect(rect, radius, radius, glow)
-                        fill.color = Palette.cell(shade)
-                        canvas.drawRoundRect(rect, radius, radius, fill)
-                        if (date == today && pending) drawTodayRing(canvas, rect, radius, density)
-                    }
-                    is Look.Dithered -> {
-                        // Sparse dots read fainter than a filled cell, so keep enough alpha to show the shade.
-                        val base = if (shade == Shade.None) Palette.TRACK_DOT else Palette.atLeastAlpha(Palette.cell(shade), 0.6f)
-                        dots.color = Palette.mix(base, Palette.HOT, look.heat)
-                        // Per-dot noise, not a 4x4 Bayer tile: a tile repeats per cell and reads as glyphs.
-                        drawDots(canvas, x, y, cell, week, weekday, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
-                    }
-                    is Look.Track -> {
-                        dots.color = Palette.mix(Palette.TRACK_DOT, Palette.SONAR_DOT, look.lit)
-                        val track = Dither(TRACK_DENSITY + TRACK_DENSITY * look.lit, shift = 0)
-                        drawDots(canvas, x, y, cell, week, weekday, dots, track::shows)
-                    }
-                }
-            }
-        }
-
-        if (band > 0f) drawMonthLabels(canvas, firstSunday, weeks, left, pitch, top - 5f * density, density)
-        return bitmap
-    }
+    /** Share of the wipe during which a soft flash marks the tap. */
+    private const val TAP_FLASH = 0.3f
 
     /** Where the graph bitmap sits in the widget, in px, so a [TapPoint] can be placed relative to the grid. */
     data class Placement(val widgetWidth: Float, val widgetHeight: Float, val left: Float, val top: Float) {
@@ -127,10 +47,223 @@ object Graph {
         fun y(tap: TapPoint) = tap.y * widgetHeight - top
     }
 
-    private const val TRACK_DENSITY = 0.25f
+    /** One drawable day. [shade] is null for a date with no data yet, which only ever draws as empty track. */
+    private class Cell(val x: Float, val y: Float, val week: Int, val weekday: Int, val shade: Shade?, val isToday: Boolean)
 
-    /** Share of the wipe during which a soft flash marks the tap. */
-    private const val TAP_FLASH = 0.3f
+    private class Label(val text: String, val x: Float)
+
+    class Painter(
+        history: History,
+        today: LocalDate,
+        private val width: Int,
+        private val height: Int,
+        private val density: Float,
+        private val placement: Placement?,
+    ) {
+        private val pitch: Float
+        private val cell: Float
+        private val left: Float
+        private val top: Float
+        private val gridWidth: Float
+        private val gridHeight: Float
+        private val cells: List<Cell>
+        private val labels: List<Label>
+        private val labelBaseline: Float
+        private val pending = (history.count(today) ?: 0) == 0
+
+        /** The busiest cells' glow, blurred once here rather than per cell per frame. */
+        private val glow: Bitmap
+        private val glowInset: Float
+
+        init {
+            val edge = EDGE_DP * density
+            val band = if (height >= MIN_HEIGHT_FOR_LABELS_DP * density) LABEL_BAND_DP * density else 0f
+            // Seven rows span six pitches plus one cell.
+            pitch = min((height - 2 * edge - band) / (7 - GAP_RATIO), MAX_PITCH_DP * density)
+            val gap = pitch * GAP_RATIO
+            cell = pitch - gap
+            val weeks = floor((width - 2 * edge + gap) / pitch).toInt().coerceAtLeast(1)
+            gridWidth = weeks * pitch - gap
+            gridHeight = 7 * pitch - gap
+            left = (width - gridWidth) / 2f
+            // Labels and cells stay together, centered in whatever height is left over.
+            top = band + (height - band - gridHeight) / 2f
+
+            val thisSunday = today.minusDays((today.dayOfWeek.value % 7).toLong())
+            val firstSunday = thisSunday.minusWeeks((weeks - 1).toLong())
+            val shading = Shading((0L until 365L).map { history.count(today.minusDays(it)) ?: 0 })
+            cells = buildList {
+                for (week in 0 until weeks) for (weekday in 0 until 7) {
+                    val date = firstSunday.plusDays(week * 7L + weekday)
+                    if (date.isAfter(today)) continue
+                    val shade = history.count(date)?.let(shading::of)
+                    add(Cell(left + week * pitch, top + weekday * pitch, week, weekday, shade, date == today))
+                }
+            }
+            labelBaseline = top - 5f * density
+            labels = if (band > 0f) monthLabels(firstSunday, weeks) else emptyList()
+
+            val blur = cell * 0.35f
+            glowInset = blur * 2
+            val side = (cell + 2 * glowInset).toInt().coerceAtLeast(1)
+            glow = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+            Canvas(glow).drawRoundRect(
+                RectF(glowInset, glowInset, glowInset + cell, glowInset + cell),
+                cell * 0.25f,
+                cell * 0.25f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Palette.ACCENT
+                    alpha = 128
+                    maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+                },
+            )
+        }
+
+        /** [scene] is a frame of the tap ripple; [Scene.Rest] draws the plain grid. */
+        fun draw(scene: Scene = Scene.Rest): Bitmap {
+            val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+
+            // The tap in this bitmap's pixels. It can sit outside the bitmap (a tap on the stats).
+            val tap = scene.tap
+            val originX = if (tap != null && placement != null) placement.x(tap) else width / 2f
+            val originY = if (tap != null && placement != null) placement.y(tap) else height / 2f
+            val reach = listOf(left to top, left + gridWidth to top, left to top + gridHeight, left + gridWidth to top + gridHeight)
+                .maxOf { (x, y) -> hypot(x - originX, y - originY) } / pitch
+
+            Ripple.ring(scene, reach)?.let { drawRing(canvas, it, originX, originY) }
+            if (scene is Scene.Wiping && scene.progress < TAP_FLASH) drawTapFlash(canvas, scene.progress, originX, originY)
+
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+            val dots = Paint()
+            val radius = cell * 0.25f
+            val rect = RectF()
+            for (c in cells) {
+                val distance = hypot(c.x + cell / 2 - originX, c.y + cell / 2 - originY) / pitch
+                val look = Ripple.look(scene, distance, reach)
+                val shade = c.shade
+                when {
+                    // No data for this date yet: only the empty track, and only while animating.
+                    shade == null -> if (scene != Scene.Rest) {
+                        val lit = (look as? Look.Track)?.lit ?: 0f
+                        drawTrack(canvas, c, lit, dots)
+                    }
+                    look == Look.Settled -> {
+                        rect.set(c.x, c.y, c.x + cell, c.y + cell)
+                        if (shade == Shade.Fourth) canvas.drawBitmap(glow, c.x - glowInset, c.y - glowInset, null)
+                        fill.color = Palette.cell(shade)
+                        canvas.drawRoundRect(rect, radius, radius, fill)
+                        if (c.isToday && pending) drawTodayRing(canvas, rect, radius)
+                    }
+                    look is Look.Dithered -> {
+                        // Sparse dots read fainter than a filled cell, so keep enough alpha to show the shade.
+                        val base = if (shade == Shade.None) Palette.TRACK_DOT else Palette.atLeastAlpha(Palette.cell(shade), 0.6f)
+                        dots.color = Palette.mix(base, Palette.HOT, look.heat)
+                        // Per-dot noise, not a 4x4 Bayer tile: a tile repeats per cell and reads as glyphs.
+                        drawDots(canvas, c, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+                    }
+                    look is Look.Track -> drawTrack(canvas, c, look.lit, dots)
+                }
+            }
+
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Palette.FG_3
+                textSize = 10.5f * density
+                typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            }
+            for (label in labels) canvas.drawText(label.text, label.x, labelBaseline, labelPaint)
+            return bitmap
+        }
+
+        private fun drawTrack(canvas: Canvas, c: Cell, lit: Float, paint: Paint) {
+            paint.color = Palette.mix(Palette.TRACK_DOT, Palette.SONAR_DOT, lit)
+            val track = Dither(TRACK_DENSITY + TRACK_DENSITY * lit, shift = 0)
+            drawDots(canvas, c, paint, track::shows)
+        }
+
+        private fun drawTodayRing(canvas: Canvas, cell: RectF, radius: Float) {
+            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = density
+                color = Palette.PROGRESS
+            }
+            val outset = density * 0.5f
+            cell.inset(-outset, -outset)
+            canvas.drawRoundRect(cell, radius + outset, radius + outset, ring)
+        }
+
+        /** A cell as a [DOTS]x[DOTS] grid of square dots; [shows] takes grid-wide dot coordinates so patterns join up. */
+        private fun drawDots(canvas: Canvas, c: Cell, paint: Paint, shows: (Int, Int) -> Boolean) {
+            val step = cell / DOTS
+            val dot = step * 0.72f
+            val inset = (step - dot) / 2
+            for (i in 0 until DOTS) for (j in 0 until DOTS) {
+                if (!shows(c.week * DOTS + i, c.weekday * DOTS + j)) continue
+                val dx = c.x + i * step + inset
+                val dy = c.y + j * step + inset
+                canvas.drawRect(dx, dy, dx + dot, dy + dot, paint)
+            }
+        }
+
+        /**
+         * A soft glowing ring around the tap, under the cells: one radial
+         * gradient that peaks at the radius, far cheaper than blurring a stroke.
+         */
+        private fun drawRing(canvas: Canvas, ring: Ring, x: Float, y: Float) {
+            if (ring.radius <= 0f) return
+            val tint = when (ring.tint) {
+                Ring.Tint.White -> Palette.HOT
+                Ring.Tint.Accent -> Palette.ACCENT
+            }
+            val radius = ring.radius * pitch
+            val halfWidth = pitch * 1.3f
+            val outer = radius + halfWidth
+            val inner = ((radius - halfWidth) / outer).coerceAtLeast(0f)
+            val peak = radius / outer
+            val color = Palette.withAlpha(tint, ring.alpha * 1.6f)
+            val clear = Palette.withAlpha(tint, 0f)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    x, y, outer,
+                    intArrayOf(clear, clear, color, clear),
+                    floatArrayOf(0f, inner, peak, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawCircle(x, y, outer, paint)
+        }
+
+        /** A brief soft dot where the finger landed, swelling and fading over the wipe's first moments. */
+        private fun drawTapFlash(canvas: Canvas, progress: Float, x: Float, y: Float) {
+            val t = progress / TAP_FLASH
+            val radius = (9f + 12f * t) * density
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    x, y, radius,
+                    Palette.withAlpha(Palette.HOT, 0.5f * (1f - t)),
+                    Palette.withAlpha(Palette.HOT, 0f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawCircle(x, y, radius, paint)
+        }
+
+        /** A label over each week that opens a month, dropped where it would crowd the next or overflow. */
+        private fun monthLabels(firstSunday: LocalDate, weeks: Int): List<Label> {
+            val paint = Paint().apply { textSize = 10.5f * density }
+            val starts = (0 until weeks).filter { week ->
+                val sunday = firstSunday.plusWeeks(week.toLong())
+                week == 0 || sunday.month != sunday.minusWeeks(1).month
+            }
+            val minWeeksApart = (paint.measureText("Mmm") / pitch).toInt() + 1
+            return starts.filterIndexed { i, week ->
+                val next = starts.getOrNull(i + 1) ?: Int.MAX_VALUE
+                next - week >= minWeeksApart && week + minWeeksApart <= weeks
+            }.map { week ->
+                Label(firstSunday.plusWeeks(week.toLong()).month.getDisplayName(TextStyle.SHORT, Locale.getDefault()), left + week * pitch)
+            }
+        }
+    }
 
     private val Scene.tap: TapPoint?
         get() = when (this) {
@@ -140,97 +273,10 @@ object Graph {
             is Scene.Revealing -> tap
         }
 
-    private fun drawTodayRing(canvas: Canvas, cell: RectF, radius: Float, density: Float) {
-        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = density
-            color = Palette.PROGRESS
-        }
-        val outset = density * 0.5f
-        cell.inset(-outset, -outset)
-        canvas.drawRoundRect(cell, radius + outset, radius + outset, ring)
-    }
-
-    /** A cell as a [DOTS]x[DOTS] grid of square dots; [shows] takes grid-wide dot coordinates so patterns join up. */
-    private fun drawDots(
-        canvas: Canvas,
-        x: Float,
-        y: Float,
-        cell: Float,
-        week: Int,
-        weekday: Int,
-        paint: Paint,
-        shows: (Int, Int) -> Boolean,
-    ) {
-        val step = cell / DOTS
-        val dot = step * 0.72f
-        val inset = (step - dot) / 2
-        for (i in 0 until DOTS) for (j in 0 until DOTS) {
-            if (!shows(week * DOTS + i, weekday * DOTS + j)) continue
-            val dx = x + i * step + inset
-            val dy = y + j * step + inset
-            canvas.drawRect(dx, dy, dx + dot, dy + dot, paint)
-        }
-    }
-
-    /** A soft glowing ring around the tap, under the cells. */
-    private fun drawRing(canvas: Canvas, ring: Ring, x: Float, y: Float, pitch: Float) {
-        if (ring.radius <= 0f) return
-        val tint = when (ring.tint) {
-            Ring.Tint.White -> Palette.HOT
-            Ring.Tint.Accent -> Palette.ACCENT
-        }
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = pitch * 1.2f
-            color = Palette.withAlpha(tint, ring.alpha)
-            maskFilter = BlurMaskFilter(pitch * 0.9f, BlurMaskFilter.Blur.NORMAL)
-        }
-        canvas.drawCircle(x, y, ring.radius * pitch, paint)
-    }
-
-    /** A brief soft dot where the finger landed, swelling and fading over the wipe's first moments. */
-    private fun drawTapFlash(canvas: Canvas, progress: Float, x: Float, y: Float, density: Float) {
-        val t = progress / TAP_FLASH
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Palette.withAlpha(Palette.HOT, 0.5f * (1f - t))
-            maskFilter = BlurMaskFilter(4f * density, BlurMaskFilter.Blur.NORMAL)
-        }
-        canvas.drawCircle(x, y, (5f + 12f * t) * density, paint)
-    }
-
     /** A stable pseudo-random 0..1 for [seed], so dither textures don't jump between frames. */
     private fun noise(seed: Int, salt: Int): Float {
         var h = seed * 374761393 + salt * 668265263
         h = (h xor (h ushr 13)) * 1274126177
         return ((h xor (h ushr 16)) and 0xFFFF) / 65535f
-    }
-
-    /** A label over each week that opens a month, dropped where it would crowd the next or overflow. */
-    private fun drawMonthLabels(
-        canvas: Canvas,
-        firstSunday: LocalDate,
-        weeks: Int,
-        left: Float,
-        pitch: Float,
-        baseline: Float,
-        density: Float,
-    ) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Palette.FG_3
-            textSize = 10.5f * density
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        }
-        val starts = (0 until weeks).filter { week ->
-            val sunday = firstSunday.plusWeeks(week.toLong())
-            week == 0 || sunday.month != sunday.minusWeeks(1).month
-        }
-        val minWeeksApart = (paint.measureText("Mmm") / pitch).toInt() + 1
-        starts.forEachIndexed { i, week ->
-            val next = starts.getOrNull(i + 1) ?: Int.MAX_VALUE
-            if (next - week < minWeeksApart || week + minWeeksApart > weeks) return@forEachIndexed
-            val label = firstSunday.plusWeeks(week.toLong()).month.getDisplayName(TextStyle.SHORT, Locale.getDefault())
-            canvas.drawText(label, left + week * pitch, baseline, paint)
-        }
     }
 }
