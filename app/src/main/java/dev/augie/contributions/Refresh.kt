@@ -29,11 +29,10 @@ object Refresh {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP, request)
     }
 
-    /** [animate] plays the dither while fetching: for taps, where someone is watching. */
-    fun now(context: Context, animate: Boolean = false) {
-        val request = OneTimeWorkRequestBuilder<RefreshWorker>()
-            .setInputData(workDataOf(RefreshWorker.KEY_ANIMATE to animate))
-            .build()
+    /** With a [tap], plays the ripple from it while fetching: someone is watching. */
+    fun now(context: Context, tap: TapPoint? = null) {
+        val input = if (tap == null) workDataOf() else workDataOf(RefreshWorker.KEY_TAP_X to tap.x, RefreshWorker.KEY_TAP_Y to tap.y)
+        val request = OneTimeWorkRequestBuilder<RefreshWorker>().setInputData(input).build()
         WorkManager.getInstance(context).enqueueUniqueWork(NOW, ExistingWorkPolicy.KEEP, request)
     }
 
@@ -50,48 +49,52 @@ class RefreshWorker(context: Context, params: WorkerParameters) : Worker(context
         val store = Store(applicationContext)
         val sync = FutureTask { Sync.refresh(store.history(), LocalDate.now(), GitHub::year) }
         Thread(sync, "contributions-sync").start()
-        val animate = inputData.getBoolean(KEY_ANIMATE, false)
-        val shift = if (animate) dissolveWhile(sync) else 0
+        val tap = if (inputData.hasKeyWithValueOfType(KEY_TAP_X, java.lang.Float::class.java)) {
+            TapPoint(inputData.getFloat(KEY_TAP_X, 0.5f), inputData.getFloat(KEY_TAP_Y, 0.5f))
+        } else {
+            null
+        }
+        if (tap != null) wipeWhile(sync, tap)
         when (val result = sync.get()) {
             is SyncResult.Synced -> store.saveSuccess(result.history, Instant.now())
             is SyncResult.Failed -> store.saveFailure(result.reason)
         }
         // Redraw either way: the date may have rolled over even if GitHub is unreachable.
-        if (animate) reveal(shift)
+        if (tap != null) reveal(tap)
         ContributionWidget.renderAll(applicationContext)
         return Result.success()
     }
 
-    /** Dithers the old grid out, then crawls the pattern until [sync] finishes. Returns the final shift. */
-    private fun dissolveWhile(sync: FutureTask<*>): Int {
-        for (coverage in OUT) frame(Dither(coverage, 0))
-        var shift = 0
-        val deadline = SystemClock.uptimeMillis() + MAX_CRAWL_MS
-        while (!sync.isDone && SystemClock.uptimeMillis() < deadline) {
-            frame(Dither(FLOOR, ++shift), CRAWL_FRAME_MS)
+    /** Ripples the old grid away from [tap], then pulses sonar from it until [sync] finishes. */
+    private fun wipeWhile(sync: FutureTask<*>, tap: TapPoint) {
+        for (f in 1..WIPE_FRAMES) frame(Scene.Wiping(tap, f / WIPE_FRAMES.toFloat()))
+        val start = SystemClock.uptimeMillis()
+        while (!sync.isDone && SystemClock.uptimeMillis() - start < MAX_WAIT_MS) {
+            frame(Scene.Waiting(tap, SystemClock.uptimeMillis() - start), WAIT_FRAME_MS)
         }
-        return shift
     }
 
-    /** Dithers the fresh grid in from the crawl's pattern; the caller draws the final full frame. */
-    private fun reveal(shift: Int) {
-        for (coverage in IN) frame(Dither(coverage, shift))
+    /** Ripples the fresh grid in from [tap]; the caller draws the final resting frame. */
+    private fun reveal(tap: TapPoint) {
+        for (f in 0 until REVEAL_FRAMES) frame(Scene.Revealing(tap, f / REVEAL_FRAMES.toFloat()))
     }
 
-    private fun frame(dither: Dither, holdMs: Long = FRAME_MS) {
-        ContributionWidget.renderAll(applicationContext, dither)
-        SystemClock.sleep(holdMs)
+    /** Draws [scene] and holds it until [holdMs] after the draw began, so slow draws don't stretch the ripple. */
+    private fun frame(scene: Scene, holdMs: Long = FRAME_MS) {
+        val start = SystemClock.uptimeMillis()
+        ContributionWidget.renderAll(applicationContext, scene)
+        SystemClock.sleep((holdMs - (SystemClock.uptimeMillis() - start)).coerceAtLeast(0L))
     }
 
     companion object {
-        const val KEY_ANIMATE = "animate"
+        const val KEY_TAP_X = "tapX"
+        const val KEY_TAP_Y = "tapY"
 
         private const val FRAME_MS = 55L
-        private const val CRAWL_FRAME_MS = 110L
+        private const val WAIT_FRAME_MS = 80L
+        private const val WIPE_FRAMES = 9
+        private const val REVEAL_FRAMES = 18
         /** Past this the fetch is probably timing out; stop animating and just wait. */
-        private const val MAX_CRAWL_MS = 12_000L
-        private const val FLOOR = 0.3f
-        private val OUT = floatArrayOf(0.8f, 0.6f, 0.45f, FLOOR)
-        private val IN = floatArrayOf(0.45f, 0.6f, 0.75f, 0.9f)
+        private const val MAX_WAIT_MS = 12_000L
     }
 }

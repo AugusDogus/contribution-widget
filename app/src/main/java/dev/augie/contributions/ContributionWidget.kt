@@ -36,7 +36,10 @@ class ContributionWidget : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ACTION_REFRESH -> Refresh.now(context, animate = true)
+            ACTION_REFRESH -> {
+                val zone = intent.getIntExtra(EXTRA_ZONE, -1)
+                Refresh.now(context, if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER)
+            }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
                 renderAll(context)
@@ -48,6 +51,7 @@ class ContributionWidget : AppWidgetProvider() {
 
     companion object {
         private const val ACTION_REFRESH = "dev.augie.contributions.REFRESH"
+        private const val EXTRA_ZONE = "zone"
         private val STALE_AFTER: Duration = Duration.ofHours(2)
 
         /** Below this the grid would shrink to specks under a header, so stats move beside it. */
@@ -55,19 +59,19 @@ class ContributionWidget : AppWidgetProvider() {
 
         private enum class Shape { Row, Stacked }
 
-        fun renderAll(context: Context, dither: Dither = Dither.FULL) {
+        fun renderAll(context: Context, scene: Scene = Scene.Rest) {
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
-            render(context, manager, ids, dither)
+            render(context, manager, ids, scene)
         }
 
-        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, dither: Dither = Dither.FULL) {
+        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, scene: Scene = Scene.Rest) {
             if (ids.isEmpty()) return
             val store = Store(context)
             val history = store.history()
             val status = store.status()
             val now = ZonedDateTime.now(ZoneId.systemDefault())
-            for (id in ids) manager.updateAppWidget(id, views(context, manager, id, history, status, now, dither))
+            for (id in ids) manager.updateAppWidget(id, views(context, manager, id, history, status, now, scene))
         }
 
         private fun views(
@@ -77,7 +81,7 @@ class ContributionWidget : AppWidgetProvider() {
             history: History,
             status: SyncStatus,
             now: ZonedDateTime,
-            dither: Dither,
+            scene: Scene,
         ): RemoteViews {
             val res = context.resources
             val density = res.displayMetrics.density
@@ -115,34 +119,49 @@ class ContributionWidget : AppWidgetProvider() {
             views.setTextViewText(R.id.notice, separateNotice ?: "")
 
             val padding = res.getDimension(R.dimen.widget_padding)
-            val (graphWidth, graphHeight) = when (shape) {
-                Shape.Row -> Pair(
-                    widthDp * density - 2 * padding - res.getDimension(R.dimen.row_stats_width) -
-                        res.getDimension(R.dimen.graph_gap),
-                    heightDp * density - 2 * padding,
-                )
-                Shape.Stacked -> Pair(
-                    widthDp * density - 2 * padding,
-                    heightDp * density - 2 * padding - res.getDimension(R.dimen.header_height) -
-                        res.getDimension(R.dimen.graph_gap) -
-                        if (separateNotice == null) 0f else res.getDimension(R.dimen.notice_height),
-                )
+            val widgetWidth = widthDp * density
+            val widgetHeight = heightDp * density
+            val gap = res.getDimension(R.dimen.graph_gap)
+            // The graph's box in the widget: its size for the bitmap, its corner to place taps on the grid.
+            val graphLeft: Float
+            val graphTop: Float
+            when (shape) {
+                Shape.Row -> {
+                    graphLeft = padding + res.getDimension(R.dimen.row_stats_width) + gap
+                    graphTop = padding
+                }
+                Shape.Stacked -> {
+                    graphLeft = padding
+                    graphTop = padding + res.getDimension(R.dimen.header_height) + gap +
+                        if (separateNotice == null) 0f else res.getDimension(R.dimen.notice_height)
+                }
             }
+            val graphWidth = widgetWidth - padding - graphLeft
+            val graphHeight = widgetHeight - padding - graphTop
             if (history.earliest != null && graphWidth >= 1f && graphHeight >= 1f) {
+                val placement = Graph.Placement(widgetWidth, widgetHeight, graphLeft, graphTop)
                 views.setImageViewBitmap(
                     R.id.graph,
-                    Graph.draw(history, today, graphWidth.toInt(), graphHeight.toInt(), density, dither),
+                    Graph.draw(history, today, graphWidth.toInt(), graphHeight.toInt(), density, scene, placement),
                 )
             }
 
-            val refresh = Intent(context, ContributionWidget::class.java).setAction(ACTION_REFRESH)
-            views.setOnClickPendingIntent(
-                R.id.root,
-                PendingIntent.getBroadcast(
-                    context, 0, refresh, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                ),
-            )
+            // The whole widget refreshes from its center (what TalkBack activates); each tap zone, from itself.
+            views.setOnClickPendingIntent(R.id.root, refreshIntent(context, zone = null))
+            TapZones.IDS.forEachIndexed { zone, viewId -> views.setOnClickPendingIntent(viewId, refreshIntent(context, zone)) }
             return views
+        }
+
+        /** Distinct request codes keep each zone's intent, and its extra, from overwriting another's. */
+        private fun refreshIntent(context: Context, zone: Int?): PendingIntent {
+            val intent = Intent(context, ContributionWidget::class.java).setAction(ACTION_REFRESH)
+            if (zone != null) intent.putExtra(EXTRA_ZONE, zone)
+            return PendingIntent.getBroadcast(
+                context,
+                if (zone == null) 0 else 1 + zone,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
         }
 
         private fun streakText(context: Context, streak: Int, shape: Shape): CharSequence =
