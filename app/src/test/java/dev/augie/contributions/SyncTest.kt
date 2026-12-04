@@ -52,4 +52,11 @@ class SyncTest {
         val result = Sync.refresh(History(emptyList()), today) { FetchResult.Failed("offline") }
         assertEquals(SyncResult.Failed("offline"), result)
     }
+
+    @Test
+    fun `an unknown user fails the sync and names them`() {
+        val login = (GitHubLogin.parse("nobody-here") as GitHubLogin.Parsed.Valid).login
+        val result = Sync.refresh(History(emptyList()), today) { FetchResult.UserNotFound(login) }
+        assertEquals(SyncResult.Failed("GitHub has no user named nobody-here."), result)
+    }
 }

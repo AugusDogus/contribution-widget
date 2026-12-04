@@ -55,14 +55,14 @@
                 android:visibility="gone" />
         </LinearLayout>
 
-        <ImageView
-            android:id="@+id/graph"
+        <!-- Holds graph_still (at rest) or graph_frames (a strip the launcher flips itself). -->
+        <FrameLayout
+            android:id="@+id/graph_slot"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="@dimen/graph_gap"
             android:layout_weight="1"
-            android:importantForAccessibility="no"
-            android:scaleType="fitCenter" />
+            android:importantForAccessibility="no" />
     </LinearLayout>
 
     <include layout="@layout/tap_zones" />

@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -28,17 +29,20 @@ class ContributionWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         Refresh.schedule(context)
         Refresh.now(context)
-        render(context, manager, ids)
+        render(context, manager, ids, Motion.Still(Scene.Rest))
     }
 
     override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, id: Int, options: Bundle) =
-        render(context, manager, intArrayOf(id))
+        render(context, manager, intArrayOf(id), Motion.Still(Scene.Rest))
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_REFRESH -> {
                 val zone = intent.getIntExtra(EXTRA_ZONE, -1)
-                Refresh.now(context, if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER)
+                val tap = if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER
+                // Answer the touch now; the refresh itself waits for WorkManager to start.
+                renderAll(context, Motion.Still(Scene.Wiping(tap, Refresh.FIRST_WIPE_PROGRESS)))
+                Refresh.now(context, tap)
             }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
@@ -49,6 +53,18 @@ class ContributionWidget : AppWidgetProvider() {
         }
     }
 
+    /** What the graph does in one update. */
+    sealed interface Motion {
+        data class Still(val scene: Scene) : Motion
+
+        /**
+         * A strip of frames the launcher flips through by itself, [intervalMs]
+         * apart, looping. The last frame repeats [hold] more times as slack for
+         * the next update to land before the strip wraps around.
+         */
+        data class Strip(val scenes: List<Scene>, val intervalMs: Int, val hold: Int) : Motion
+    }
+
     companion object {
         private const val ACTION_REFRESH = "dev.augie.contributions.REFRESH"
         private const val EXTRA_ZONE = "zone"
@@ -57,21 +73,118 @@ class ContributionWidget : AppWidgetProvider() {
         /** Below this the grid would shrink to specks under a header, so stats move beside it. */
         private const val STACK_MIN_HEIGHT_DP = 140
 
+        /** More frames per strip than this buys little and keeps big bitmaps alive in the launcher. */
+        private const val MAX_STRIP_FRAMES = 24
+
+        /** Share of the launcher's per-update bitmap cap that a strip may use. */
+        private const val STRIP_BUDGET_SHARE = 0.5
+
         private enum class Shape { Row, Stacked }
 
-        fun renderAll(context: Context, scene: Scene = Scene.Rest) {
+        fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) {
             val manager = AppWidgetManager.getInstance(context)
-            val ids = manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
-            render(context, manager, ids, scene)
+            render(context, manager, ids(context, manager), motion)
         }
 
-        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, scene: Scene = Scene.Rest) {
+        /**
+         * Distinct frames one strip can carry for every placed widget. The
+         * system rejects an update whose bitmaps exceed 1.5 screens of ARGB
+         * pixels (AppWidgetManager), so this stays well under that.
+         */
+        fun stripCapacity(context: Context): Int {
+            val manager = AppWidgetManager.getInstance(context)
+            val metrics = context.resources.displayMetrics
+            val cap = 6.0 * metrics.widthPixels * metrics.heightPixels
+            val frameBytes = ids(context, manager).maxOfOrNull { id ->
+                val box = Box.of(context, manager, id, noticeShown = false)
+                4.0 * box.graphWidth * box.graphHeight
+            } ?: return MAX_STRIP_FRAMES
+            return (cap * STRIP_BUDGET_SHARE / frameBytes).toInt().coerceIn(1, MAX_STRIP_FRAMES)
+        }
+
+        private fun ids(context: Context, manager: AppWidgetManager) =
+            manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
+
+        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion) {
             if (ids.isEmpty()) return
             val store = Store(context)
+            val login = store.login()
             val history = store.history()
             val status = store.status()
             val now = ZonedDateTime.now(ZoneId.systemDefault())
-            for (id in ids) manager.updateAppWidget(id, views(context, manager, id, history, status, now, scene))
+            for (id in ids) {
+                val views = if (login == null) setupViews(context, manager, id) else views(context, manager, id, history, status, now, motion)
+                manager.updateAppWidget(id, views)
+            }
+        }
+
+        /** Where the graph sits in one widget, in px, from the size the launcher reports. */
+        private data class Box(
+            val shape: Shape,
+            val widgetWidth: Float,
+            val widgetHeight: Float,
+            val graphLeft: Float,
+            val graphTop: Float,
+            val padding: Float,
+        ) {
+            val graphWidth get() = widgetWidth - graphLeft - padding
+            val graphHeight get() = widgetHeight - graphTop - padding
+
+            companion object {
+                fun of(context: Context, manager: AppWidgetManager, id: Int, noticeShown: Boolean): Box {
+                    val res = context.resources
+                    val density = res.displayMetrics.density
+                    // Portrait size: launchers report min width and max height for it.
+                    val options = manager.getAppWidgetOptions(id)
+                    val widthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH).takeIf { it > 0 } ?: 300
+                    val heightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT).takeIf { it > 0 } ?: 100
+                    val shape = if (heightDp < STACK_MIN_HEIGHT_DP) Shape.Row else Shape.Stacked
+                    val padding = res.getDimension(R.dimen.widget_padding)
+                    val gap = res.getDimension(R.dimen.graph_gap)
+                    return when (shape) {
+                        Shape.Row -> Box(
+                            shape, widthDp * density, heightDp * density,
+                            graphLeft = padding + res.getDimension(R.dimen.row_stats_width) + gap,
+                            graphTop = padding,
+                            padding = padding,
+                        )
+                        Shape.Stacked -> Box(
+                            shape, widthDp * density, heightDp * density,
+                            graphLeft = padding,
+                            graphTop = padding + res.getDimension(R.dimen.header_height) + gap +
+                                if (noticeShown) res.getDimension(R.dimen.notice_height) else 0f,
+                            padding = padding,
+                        )
+                    }
+                }
+            }
+        }
+
+        /** Before a GitHub user is chosen: a prompt, and every tap opens setup. */
+        private fun setupViews(context: Context, manager: AppWidgetManager, id: Int): RemoteViews {
+            val box = Box.of(context, manager, id, noticeShown = true)
+            val views = RemoteViews(context.packageName, layoutOf(box.shape))
+            views.setTextViewText(R.id.streak, muted(context, "Contributions"))
+            views.setTextViewText(R.id.today, "")
+            views.setViewVisibility(R.id.notice, View.VISIBLE)
+            views.setTextViewText(R.id.notice, context.getString(R.string.choose_user))
+            views.removeAllViews(R.id.graph_slot)
+            val setup = PendingIntent.getActivity(
+                context,
+                SETUP_REQUEST,
+                Intent(context, SetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            views.setOnClickPendingIntent(R.id.root, setup)
+            TapZones.IDS.forEach { views.setOnClickPendingIntent(it, setup) }
+            return views
+        }
+
+        private const val SETUP_REQUEST = 1000
+
+        private fun layoutOf(shape: Shape) = when (shape) {
+            Shape.Row -> R.layout.widget_row
+            Shape.Stacked -> R.layout.widget
         }
 
         private fun views(
@@ -81,24 +194,12 @@ class ContributionWidget : AppWidgetProvider() {
             history: History,
             status: SyncStatus,
             now: ZonedDateTime,
-            scene: Scene,
+            motion: Motion,
         ): RemoteViews {
-            val res = context.resources
-            val density = res.displayMetrics.density
+            val density = context.resources.displayMetrics.density
             val today = now.toLocalDate()
-
-            // Portrait size: launchers report min width and max height for it.
-            val options = manager.getAppWidgetOptions(id)
-            val widthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH).takeIf { it > 0 } ?: 300
-            val heightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT).takeIf { it > 0 } ?: 100
-            val shape = if (heightDp < STACK_MIN_HEIGHT_DP) Shape.Row else Shape.Stacked
-            val views = RemoteViews(
-                context.packageName,
-                when (shape) {
-                    Shape.Row -> R.layout.widget_row
-                    Shape.Stacked -> R.layout.widget
-                },
-            )
+            val shape = Box.of(context, manager, id, noticeShown = false).shape
+            val views = RemoteViews(context.packageName, layoutOf(shape))
 
             val notice = notice(status, history, now.toInstant(), shape)
             // A row has no spare line, so with data on screen its notice takes today's second line.
@@ -118,32 +219,15 @@ class ContributionWidget : AppWidgetProvider() {
             views.setViewVisibility(R.id.notice, if (separateNotice == null) View.GONE else View.VISIBLE)
             views.setTextViewText(R.id.notice, separateNotice ?: "")
 
-            val padding = res.getDimension(R.dimen.widget_padding)
-            val widgetWidth = widthDp * density
-            val widgetHeight = heightDp * density
-            val gap = res.getDimension(R.dimen.graph_gap)
-            // The graph's box in the widget: its size for the bitmap, its corner to place taps on the grid.
-            val graphLeft: Float
-            val graphTop: Float
-            when (shape) {
-                Shape.Row -> {
-                    graphLeft = padding + res.getDimension(R.dimen.row_stats_width) + gap
-                    graphTop = padding
+            // The slot gets a fresh child every update: a new strip must start flipping from its first frame.
+            views.removeAllViews(R.id.graph_slot)
+            val box = Box.of(context, manager, id, noticeShown = separateNotice != null)
+            if (history.earliest != null && box.graphWidth >= 1f && box.graphHeight >= 1f) {
+                val placement = Graph.Placement(box.widgetWidth, box.widgetHeight, box.graphLeft, box.graphTop)
+                val draw = { scene: Scene ->
+                    Graph.draw(history, today, box.graphWidth.toInt(), box.graphHeight.toInt(), density, scene, placement)
                 }
-                Shape.Stacked -> {
-                    graphLeft = padding
-                    graphTop = padding + res.getDimension(R.dimen.header_height) + gap +
-                        if (separateNotice == null) 0f else res.getDimension(R.dimen.notice_height)
-                }
-            }
-            val graphWidth = widgetWidth - padding - graphLeft
-            val graphHeight = widgetHeight - padding - graphTop
-            if (history.earliest != null && graphWidth >= 1f && graphHeight >= 1f) {
-                val placement = Graph.Placement(widgetWidth, widgetHeight, graphLeft, graphTop)
-                views.setImageViewBitmap(
-                    R.id.graph,
-                    Graph.draw(history, today, graphWidth.toInt(), graphHeight.toInt(), density, scene, placement),
-                )
+                views.addView(R.id.graph_slot, graphViews(context, motion, draw))
             }
 
             // The whole widget refreshes from its center (what TalkBack activates); each tap zone, from itself.
@@ -151,6 +235,25 @@ class ContributionWidget : AppWidgetProvider() {
             TapZones.IDS.forEachIndexed { zone, viewId -> views.setOnClickPendingIntent(viewId, refreshIntent(context, zone)) }
             return views
         }
+
+        private fun graphViews(context: Context, motion: Motion, draw: (Scene) -> Bitmap): RemoteViews =
+            when (motion) {
+                is Motion.Still -> RemoteViews(context.packageName, R.layout.graph_still).apply {
+                    setImageViewBitmap(R.id.graph, draw(motion.scene))
+                }
+                is Motion.Strip -> RemoteViews(context.packageName, R.layout.graph_frames).apply {
+                    setInt(R.id.frames, "setFlipInterval", motion.intervalMs)
+                    val frames = motion.scenes.map(draw)
+                    // Repeats reuse one Bitmap, which the update's bitmap cache stores once.
+                    val held = frames + List(motion.hold) { frames.last() }
+                    for (bitmap in held) {
+                        addView(
+                            R.id.frames,
+                            RemoteViews(context.packageName, R.layout.graph_frame).apply { setImageViewBitmap(R.id.frame, bitmap) },
+                        )
+                    }
+                }
+            }
 
         /** Distinct request codes keep each zone's intent, and its extra, from overwriting another's. */
         private fun refreshIntent(context: Context, zone: Int?): PendingIntent {

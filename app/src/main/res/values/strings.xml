@@ -3,4 +3,12 @@
     <string name="widget_name">GitHub activity</string>
     <string name="widget_description">Contribution graph, streak, and today\'s count</string>
     <string name="refresh_action">Refresh GitHub contributions</string>
+    <string name="choose_user">Tap to choose a GitHub user</string>
+    <string name="setup_title">GitHub contributions</string>
+    <string name="setup_subtitle">Whose contributions should the widget show?</string>
+    <string name="setup_prefix">github.com/</string>
+    <string name="setup_hint">username</string>
+    <string name="setup_save">Save</string>
+    <string name="setup_checking">Checking GitHub…</string>
+    <string name="setup_add_hint">To add the widget: long-press an empty spot on your home screen, tap Widgets, then Contributions.</string>
 </resources>

@@ -18,6 +18,7 @@ object Sync {
         for (year in listOf(today.year - 1, today.year)) {
             when (val result = fetchYear(year)) {
                 is FetchResult.Fetched -> history = history.merge(result.days)
+                is FetchResult.UserNotFound -> return SyncResult.Failed(noSuchUser(result.login))
                 is FetchResult.Failed -> return SyncResult.Failed(result.reason)
             }
         }
@@ -25,9 +26,12 @@ object Sync {
         while (history.progress(today).streakStartsBeforeHistory && year >= GitHub.FIRST_YEAR) {
             when (val result = fetchYear(year--)) {
                 is FetchResult.Fetched -> history = history.merge(result.days)
+                is FetchResult.UserNotFound -> return SyncResult.Failed(noSuchUser(result.login))
                 is FetchResult.Failed -> return SyncResult.Failed(result.reason)
             }
         }
         return SyncResult.Synced(history)
     }
+
+    fun noSuchUser(login: GitHubLogin) = "GitHub has no user named ${login.value}."
 }

@@ -9,4 +9,7 @@
     <color name="glass_bottom">#EB0D171C</color>
     <color name="glass_edge">#17FFFFFF</color>
     <color name="icon_background">#0D171C</color>
+    <color name="setup_background">#0D171C</color>
+    <color name="on_accent">#062026</color>
+    <color name="error">#FF9B8F</color>
 </resources>

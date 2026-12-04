@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A strip of pre-drawn frames that the launcher flips through on its own clock,
+     so animation runs smoother than the app could push one update per frame.
+     Each strip is a fresh view: autoStart only begins flipping, at frame 0, on attach. -->
+<ViewFlipper xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/frames"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:autoStart="true"
+    android:flipInterval="33"
+    android:importantForAccessibility="no" />

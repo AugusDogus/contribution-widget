@@ -45,6 +45,19 @@ class Store(context: Context) {
         prefs.edit().putLong(KEY_SUCCESS, at.toEpochMilli()).remove(KEY_FAILURE).apply()
     }
 
+    /** The account the widget shows, or null before setup. */
+    fun login(): GitHubLogin? = when (val parsed = GitHubLogin.parse(prefs.getString(KEY_LOGIN, null) ?: "")) {
+        is GitHubLogin.Parsed.Valid -> parsed.login
+        is GitHubLogin.Parsed.Invalid -> null
+    }
+
+    /** Switching accounts drops the cached days and sync status, which belonged to the old one. */
+    fun setLogin(login: GitHubLogin) {
+        if (login().let { it != null && it.value.equals(login.value, ignoreCase = true) }) return
+        file.delete()
+        prefs.edit().clear().putString(KEY_LOGIN, login.value).apply()
+    }
+
     fun saveFailure(reason: String) {
         prefs.edit().putString(KEY_FAILURE, reason).apply()
     }
@@ -62,5 +75,6 @@ class Store(context: Context) {
     private companion object {
         const val KEY_SUCCESS = "lastSuccessAt"
         const val KEY_FAILURE = "lastFailure"
+        const val KEY_LOGIN = "login"
     }
 }
