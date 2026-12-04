@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Contributions</string>
+    <string name="widget_name">GitHub activity</string>
+    <string name="widget_description">Contribution graph, streak, and today\'s count</string>
+</resources>

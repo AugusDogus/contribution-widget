@@ -1,0 +1,66 @@
+package dev.augie.contributions
+
+import android.content.Context
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.time.LocalDate
+
+sealed interface SyncStatus {
+    data object Never : SyncStatus
+    data class Synced(val at: Instant) : SyncStatus
+    /** The last attempt failed; [lastSuccess] says how old the cached days are, if any. */
+    data class Failed(val reason: String, val lastSuccess: Instant?) : SyncStatus
+}
+
+/** The last fetched days, kept as `yyyy-mm-dd<TAB>count` lines so the widget renders offline. */
+class Store(context: Context) {
+    private val file = File(context.filesDir, "days.tsv")
+    private val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+
+    fun history(): History {
+        if (!file.exists()) return History(emptyList())
+        val days = file.readLines().mapNotNull { line ->
+            val (date, count) = line.split('\t').takeIf { it.size == 2 } ?: return@mapNotNull null
+            val parsedCount = count.toIntOrNull() ?: return@mapNotNull null
+            runCatching { Day(LocalDate.parse(date), parsedCount) }.getOrNull()
+        }
+        return History(days)
+    }
+
+    /**
+     * Writes a private temp file, then atomically swaps it in: a periodic and a
+     * tapped refresh can finish together, and readers must never see a partial
+     * or missing file.
+     */
+    fun saveSuccess(history: History, at: Instant) {
+        val temp = File.createTempFile("days", ".tmp", file.parentFile)
+        try {
+            temp.writeText(history.days().joinToString("") { "${it.date}\t${it.count}\n" })
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temp.delete()
+        }
+        prefs.edit().putLong(KEY_SUCCESS, at.toEpochMilli()).remove(KEY_FAILURE).apply()
+    }
+
+    fun saveFailure(reason: String) {
+        prefs.edit().putString(KEY_FAILURE, reason).apply()
+    }
+
+    fun status(): SyncStatus {
+        val success = prefs.getLong(KEY_SUCCESS, 0L).takeIf { it > 0 }?.let(Instant::ofEpochMilli)
+        val failure = prefs.getString(KEY_FAILURE, null)
+        return when {
+            failure != null -> SyncStatus.Failed(failure, success)
+            success != null -> SyncStatus.Synced(success)
+            else -> SyncStatus.Never
+        }
+    }
+
+    private companion object {
+        const val KEY_SUCCESS = "lastSuccessAt"
+        const val KEY_FAILURE = "lastFailure"
+    }
+}

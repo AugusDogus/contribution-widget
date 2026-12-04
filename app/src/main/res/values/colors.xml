@@ -1,0 +1,12 @@
+<resources>
+    <!-- augie.gg tokens: text on dark glass, the accent, and the in-progress yellow. -->
+    <color name="fg">#F2F6F7</color>
+    <color name="fg_2">#ADEEF4F6</color>
+    <color name="fg_3">#82EEF4F6</color>
+    <color name="accent">#8FE3F0</color>
+    <color name="progress">#F2C94C</color>
+    <color name="glass_top">#E016232A</color>
+    <color name="glass_bottom">#EB0D171C</color>
+    <color name="glass_edge">#17FFFFFF</color>
+    <color name="icon_background">#0D171C</color>
+</resources>
