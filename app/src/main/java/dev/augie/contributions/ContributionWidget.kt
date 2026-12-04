@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.AbsoluteSizeSpan
@@ -37,12 +38,18 @@ class ContributionWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_REFRESH -> {
+                val log = AnimationLog(SystemClock.elapsedRealtime())
+                log.mark("tap received")
                 val zone = intent.getIntExtra(EXTRA_ZONE, -1)
                 val tap = if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER
                 // Start moving now with the wipe's first frames; the worker, once WorkManager starts it, carries on.
                 val opening = Refresh.wipe(tap).take(Refresh.TAP_FRAMES)
-                renderAll(context, Motion.Strip(opening, Refresh.FRAME_MS, Refresh.HOLD_FRAMES))
-                Refresh.now(context, tap, wipeFrom = opening.size)
+                val prepared = prepareAll(context, Motion.Strip(opening, Refresh.FRAME_MS, Refresh.HOLD_FRAMES))
+                log.mark("tap strip drawn (${opening.size} frames)")
+                prepared.publish()
+                log.mark("tap strip sent")
+                val openingEndsAt = SystemClock.elapsedRealtime() + opening.size * Refresh.FRAME_MS
+                Refresh.now(context, tap, wipeFrom = opening.size, wipeDueAt = openingEndsAt, log = log)
             }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
@@ -51,6 +58,11 @@ class ContributionWidget : AppWidgetProvider() {
             }
             else -> super.onReceive(context, intent)
         }
+    }
+
+    /** Updates drawn but not yet sent. */
+    class Prepared(private val manager: AppWidgetManager, private val updates: List<Pair<Int, RemoteViews>>) {
+        fun publish() = updates.forEach { (id, views) -> manager.updateAppWidget(id, views) }
     }
 
     /** What the graph does in one update. */
@@ -81,9 +93,12 @@ class ContributionWidget : AppWidgetProvider() {
 
         private enum class Shape { Row, Stacked }
 
-        fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) {
+        fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) = prepareAll(context, motion).publish()
+
+        /** Draws every widget's update for [motion] without sending it, so drawing can run ahead of when it's due. */
+        fun prepareAll(context: Context, motion: Motion): Prepared {
             val manager = AppWidgetManager.getInstance(context)
-            render(context, manager, ids(context, manager), motion)
+            return Prepared(manager, prepare(context, manager, ids(context, manager), motion))
         }
 
         /**
@@ -105,16 +120,18 @@ class ContributionWidget : AppWidgetProvider() {
         private fun ids(context: Context, manager: AppWidgetManager) =
             manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
 
-        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion) {
-            if (ids.isEmpty()) return
+        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion) =
+            Prepared(manager, prepare(context, manager, ids, motion)).publish()
+
+        private fun prepare(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion): List<Pair<Int, RemoteViews>> {
+            if (ids.isEmpty()) return emptyList()
             val store = Store(context)
             val login = store.login()
             val history = store.history()
             val status = store.status()
             val now = ZonedDateTime.now(ZoneId.systemDefault())
-            for (id in ids) {
-                val views = if (login == null) setupViews(context, manager, id) else views(context, manager, id, login, history, status, now, motion)
-                manager.updateAppWidget(id, views)
+            return ids.map { id ->
+                id to if (login == null) setupViews(context, manager, id) else views(context, manager, id, login, history, status, now, motion)
             }
         }
 

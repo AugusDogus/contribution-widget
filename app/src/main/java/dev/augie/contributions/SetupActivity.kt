@@ -2,6 +2,8 @@ package dev.augie.contributions
 
 import android.app.Activity
 import android.appwidget.AppWidgetManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -44,6 +46,16 @@ class SetupActivity : Activity() {
             findViewById<TextView>(R.id.sync_status).apply {
                 text = it
                 visibility = View.VISIBLE
+            }
+        }
+
+        AnimationLog.last(this)?.let { report ->
+            findViewById<View>(R.id.report).visibility = View.VISIBLE
+            findViewById<TextView>(R.id.report_text).text = report
+            findViewById<View>(R.id.copy_report).setOnClickListener {
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText(getString(R.string.report_title), report))
+                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
             }
         }
 
