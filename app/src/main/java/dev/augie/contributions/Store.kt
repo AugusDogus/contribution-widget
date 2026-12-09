@@ -19,14 +19,21 @@ class Store(context: Context) {
     private val file = File(context.filesDir, "days.tsv")
     private val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
 
+    /**
+     * The cached days, parsed once per version of the file: an animation
+     * redraws every strip from them, and re-parsing each time cost a phone
+     * tens of milliseconds a strip.
+     */
     fun history(): History {
         if (!file.exists()) return History(emptyList())
+        val version = file.lastModified() to file.length()
+        parsed?.let { (seen, history) -> if (seen == version) return history }
         val days = file.readLines().mapNotNull { line ->
             val (date, count) = line.split('\t').takeIf { it.size == 2 } ?: return@mapNotNull null
             val parsedCount = count.toIntOrNull() ?: return@mapNotNull null
             runCatching { Day(LocalDate.parse(date), parsedCount) }.getOrNull()
         }
-        return History(days)
+        return History(days).also { parsed = version to it }
     }
 
     /**
@@ -35,6 +42,7 @@ class Store(context: Context) {
      * or missing file.
      */
     fun saveSuccess(history: History, at: Instant) {
+        parsed = null
         val temp = File.createTempFile("days", ".tmp", file.parentFile)
         try {
             temp.writeText(history.days().joinToString("") { "${it.date}\t${it.count}\n" })
@@ -55,6 +63,7 @@ class Store(context: Context) {
     fun setLogin(login: GitHubLogin) {
         if (login().let { it != null && it.value.equals(login.value, ignoreCase = true) }) return
         file.delete()
+        parsed = null
         prefs.edit().clear().putString(KEY_LOGIN, login.value).apply()
     }
 
@@ -78,6 +87,10 @@ class Store(context: Context) {
     }
 
     private companion object {
+        /** The last parse of the days file, keyed by its modification time and size. */
+        @Volatile
+        var parsed: Pair<Pair<Long, Long>, History>? = null
+
         const val KEY_SUCCESS = "lastSuccessAt"
         const val KEY_FAILURE = "lastFailure"
         const val KEY_LOGIN = "login"
