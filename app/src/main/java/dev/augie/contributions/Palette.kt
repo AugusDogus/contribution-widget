@@ -12,9 +12,6 @@ object Palette {
     /** The empty track's faint dots. */
     const val TRACK_DOT = 0x26FFFFFF
 
-    /** Track dots where a sonar ring passes. */
-    const val SONAR_DOT = 0xC0FFFFFF.toInt()
-
     /** Per-channel blend of ARGB [from] toward [to] by [t] (0..1), alpha included. */
     fun mix(from: Int, to: Int, t: Float): Int {
         val k = t.coerceIn(0f, 1f)

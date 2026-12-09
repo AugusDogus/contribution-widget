@@ -6,6 +6,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 
 /**
@@ -19,7 +20,10 @@ class AnimationLog(val tappedAt: Long, initial: String = "") {
     /** Safe from any thread: fetches mark from their own. */
     @Synchronized
     fun mark(event: String) {
-        text.append("+").append(SystemClock.elapsedRealtime() - tappedAt).append("ms ").append(event).append('\n')
+        val line = "+${SystemClock.elapsedRealtime() - tappedAt}ms $event"
+        text.append(line).append('\n')
+        // Also to the system log, so a phone's timings can be read over adb without opening the app.
+        Log.i(TAG, line)
     }
 
     @Synchronized
@@ -31,6 +35,7 @@ class AnimationLog(val tappedAt: Long, initial: String = "") {
 
     companion object {
         private const val KEY_LAST = "lastAnimation"
+        private const val TAG = "ContributionWidget"
 
         fun last(context: Context): String? = prefs(context).getString(KEY_LAST, null)
 

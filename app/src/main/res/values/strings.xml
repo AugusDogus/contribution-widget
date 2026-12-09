@@ -13,4 +13,5 @@
     <string name="setup_add_hint">To add the widget: long-press an empty spot on your home screen, tap Widgets, then Contributions.</string>
     <string name="report_title">Last tap animation</string>
     <string name="report_copy">Copy</string>
+    <string name="refresh_channel">Widget refresh</string>
 </resources>

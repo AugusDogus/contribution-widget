@@ -9,27 +9,25 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A tap's refresh: the ripple out from the tap, sonar while GitHub answers,
- * and the reveal. It runs right in the tapped process, from the widget's
- * broadcast kept alive with goAsync, never through WorkManager: with Battery
- * Saver on, a queued job can start seconds late, and a strip left waiting for
- * its successor loops back to its start on screen.
+ * and the reveal. It runs right in the tapped process (in TapService), never
+ * through WorkManager: with Battery Saver on, a queued job can start seconds
+ * late, and a strip left waiting for its successor loops back to its start.
  */
 object TapRefresh {
-    private const val WIPE_FRAMES = 15
     private const val REVEAL_FRAMES = 30
-    private const val SONAR_FRAMES = 16
-
-    /** Sonar frames the wipe's last strip plays after the wipe itself, covering the hand-off to what follows. */
-    private const val SONAR_TAIL_FRAMES = 8
 
     /**
-     * Frames each sonar step stays up. At 2, one 16-step pulse takes about a
-     * second, the reveal's pace; at 1 it took half that, matching the wipe,
-     * and back to back it read as frantic. Repeats reuse a bitmap, so slowing
-     * it costs no memory.
+     * The wipe's ring moves at a fixed speed, in grid pitches per second, so
+     * a tap far from the grid's far side takes longer instead of racing. It
+     * matches its old half second from the middle of a 4x1 graph, which felt
+     * right. The sonar's sits between the wipe's and the reveal's average,
+     * so the three read as one motion.
      */
-    private const val PULSE_REPEAT = 2
+    private const val WIPE_PITCHES_PER_SECOND = 38f
+    private const val PULSE_PITCHES_PER_SECOND = 34f
 
+    /** For reach when no widget is placed to measure (it can't be seen then anyway). */
+    private const val FALLBACK_REACH = 20f
 
     /** Strip sizes before the bitmap cap takes over: tiny first, so the first frame lands at once. */
     private val RAMP = listOf(3, 6)
@@ -38,8 +36,8 @@ object TapRefresh {
 
     /**
      * Past this GitHub is probably timing out; stop animating and leave the
-     * fetch to a job. Kept under the minute a background broadcast may run,
-     * since that job may itself start late; sonar loops on its own meanwhile.
+     * fetch to a job. Well inside a short service's three minutes; the job
+     * may itself start late.
      */
     private const val MAX_WAIT_MS = 40_000L
 
@@ -49,25 +47,31 @@ object TapRefresh {
     private fun frameMs(context: Context) = context.resources.getInteger(R.integer.frame_ms).toLong()
 
     /**
-     * Starts on its own thread and calls [done] when the broadcast may finish.
-     * A tap while one is already playing is ignored: that refresh is under way.
+     * Starts on its own thread and calls [done] when it's finished. Returns
+     * false, without calling [done], for a tap while a refresh is already
+     * playing: that one is ignored.
      */
-    fun start(context: Context, tap: TapPoint, log: AnimationLog, done: () -> Unit) {
+    fun start(context: Context, tap: TapPoint, log: AnimationLog, done: () -> Unit): Boolean {
         if (!running.compareAndSet(false, true)) {
-            done()
-            return
+            log.mark("ignored: a refresh is already playing")
+            return false
         }
         Thread({
             // Frames are due on the launcher's clock; background priority can strand them on slow cores.
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             try {
                 run(context, tap, log)
+            } catch (e: Exception) {
+                // Last resort at the thread's root: a strip left on screen would loop forever, so end at rest.
+                log.mark("failed: $e")
+                runCatching { ContributionWidget.renderAll(context) }
             } finally {
                 running.set(false)
                 log.save(context)
                 done()
             }
         }, "tap-refresh").start()
+        return true
     }
 
     private fun run(context: Context, tap: TapPoint, log: AnimationLog) {
@@ -84,145 +88,121 @@ object TapRefresh {
         }
         Thread(sync, "contributions-sync").start()
 
-        // The wipe trails into the sonar's first frames, so the pulse is already moving when the loop takes over.
-        // On a first load there's nothing to wipe: the loop starts the pulse itself, right away.
-        val pulse = SONAR_FRAMES.coerceAtMost(ContributionWidget.stripCapacity(context))
-        var loopFrom = 0
-        var loopDueAt = SystemClock.elapsedRealtime()
-        if (store.history().earliest != null) {
-            val wipe = List(WIPE_FRAMES) { Scene.Wiping(tap, (it + 1f) / WIPE_FRAMES) }
-            val tail = sonar(tap, pulse, from = 0, count = SONAR_TAIL_FRAMES / PULSE_REPEAT)
-            val handoff = playOnce(context, "wipe", wipe, log, tail = tail)
-            loopFrom = (handoff.tailFrames / PULSE_REPEAT) % pulse
-            loopDueAt = handoff.endsAt + handoff.tailFrames * frameMs(context)
+        val frameMs = frameMs(context)
+        val reach = ContributionWidget.reach(context, tap) ?: FALLBACK_REACH
+        val capacity = ContributionWidget.stripCapacity(context)
+        val wipeFrames = Ripple.frames(Ripple.wipeSpan(reach), WIPE_PITCHES_PER_SECOND, frameMs, min = 12, max = 36)
+        // One whole pulse, looped by the launcher: as many frames as its speed takes, within what one update carries.
+        val sonarCapacity = ContributionWidget.sonarCapacity(context)
+        val pulseFrames = Ripple.frames(Ripple.sonarSpan(reach), PULSE_PITCHES_PER_SECOND, frameMs, min = minOf(12, sonarCapacity), max = sonarCapacity)
+        val periodMs = pulseFrames * frameMs
+        log.mark("reach ${"%.1f".format(reach)} pitches: wipe $wipeFrames frames, pulse $pulseFrames, strips of $capacity")
+
+        // The wipe ends with every cell cleared to track, which the pulse then plays over.
+        val cleared = Scene.Wiping(tap, 1f)
+        val sonar = List(pulseFrames) { Scene.Waiting(tap, it / pulseFrames.toFloat()) }
+        // Drawn alongside the wipe, so it's ready the moment the wipe ends.
+        val pulse = FutureTask { ContributionWidget.prepareAll(context, ContributionWidget.Motion.Pulse(cleared, sonar)) }
+        Thread(pulse, "pulse-draw").start()
+        val wipe = List(wipeFrames) { Scene.Wiping(tap, (it + 1f) / wipeFrames) }
+        // On a first load there's nothing to wipe: the pulse starts right away.
+        val wiped = store.history().earliest == null || play(context, drawn(context, "wipe", ramped(wipe, capacity)).asSequence(), log)
+        if (!wiped) log.mark("wipe cut short")
+        val pulseFrom = SystemClock.elapsedRealtime()
+        when (val published = pulse.get().publish()) {
+            ContributionWidget.Published.Sent -> log.mark("pulse sent, ${SystemClock.elapsedRealtime() - pulseFrom}ms to send")
+            is ContributionWidget.Published.TooBig -> {
+                log.mark("pulse too big for the launcher: ${published.reason}")
+                ContributionWidget.renderAll(context, ContributionWidget.Motion.Still(cleared))
+            }
         }
-        val loop = waitWhile(context, sync, sonar(tap, pulse, from = loopFrom, count = pulse), loopFrom, loopDueAt, log)
+        // Every tap plays at least one whole pulse, so a quick fetch doesn't make that tap noticeably faster.
+        val deadline = pulseFrom + MAX_WAIT_MS
+        SystemClock.sleep(periodMs)
+        while (!sync.isDone && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(POLL_MS)
         if (!sync.isDone) {
-            // GitHub is slow: let a job finish the fetch rather than hold the broadcast open.
+            // GitHub is slow: let a job finish the fetch rather than keep the service running.
+            ContributionWidget.renderAll(context, ContributionWidget.Motion.Still(cleared))
             Refresh.now(context)
             log.mark("handed the fetch to a background job")
             return
         }
         store.save(sync.get())
         log.mark("data saved")
-        // Let a pulse in flight fade out first: cut short, it looks like the animation restarting from the tap.
-        val revealAt = loop?.nextEnd(SystemClock.elapsedRealtime()) ?: SystemClock.elapsedRealtime()
+        // The reveal starts as a pulse ends: cut mid-ring, it looks like the animation restarting.
+        val elapsed = SystemClock.elapsedRealtime() - pulseFrom
+        val revealAt = pulseFrom + (elapsed + periodMs - 1) / periodMs * periodMs
         val reveal = List(REVEAL_FRAMES) { Scene.Revealing(tap, it / REVEAL_FRAMES.toFloat()) }
-        playOnce(context, "reveal", reveal, log, startAt = revealAt)
+        play(context, drawn(context, "reveal", evenly(reveal, capacity)).asSequence(), log, startAt = revealAt)
         ContributionWidget.renderAll(context)
         log.mark("rest")
     }
 
-    /**
-     * [count] sonar steps of a pulse of [frames] steps, starting at step
-     * [from], each held [PULSE_REPEAT] frames. The wipe's trailing frames and the loop both come from here, so
-     * they step through the pulse identically and the loop can pick up exactly
-     * where the trailing frames stop.
-     */
-    private fun sonar(tap: TapPoint, frames: Int, from: Int, count: Int) =
-        List(count) { Scene.Waiting(tap, ((from + it) % frames) / frames.toFloat()) }.flatMap { step -> List(PULSE_REPEAT) { step } }
+    /** One strip, drawn and ready to send. */
+    private class Drawn(val label: String, val prepared: ContributionWidget.Prepared, val scenes: List<Scene>, val drawMs: Long)
 
-    /**
-     * Loops [loop] (one sonar pulse, starting at step [from]) until [sync]
-     * finishes or [MAX_WAIT_MS] passes. It's drawn now but sent at [dueAt],
-     * when the wipe's trailing frames run out; if the data arrives first, the
-     * reveal takes over instead. Returns the loop's clock if it was sent.
-     */
-    private fun waitWhile(
-        context: Context,
-        sync: FutureTask<*>,
-        loop: List<Scene>,
-        from: Int,
-        dueAt: Long,
-        log: AnimationLog,
-    ): PulseClock? {
-        if (sync.isDone) return null
-        // One looping strip: the launcher replays it on its own until the next update.
-        val prepared = ContributionWidget.prepareAll(context, ContributionWidget.Motion.Strip(loop, loop = true))
-        log.mark("sonar drawn (${loop.size} frames)")
-        while (!sync.isDone && SystemClock.elapsedRealtime() < dueAt) {
-            SystemClock.sleep((dueAt - SystemClock.elapsedRealtime()).coerceIn(1L, POLL_MS))
-        }
-        if (sync.isDone) return null
-        val sentAt = SystemClock.elapsedRealtime()
-        prepared.publish()
-        log.mark("sonar sent ${sentAt - dueAt}ms late")
+    private fun draw(context: Context, label: String, scenes: List<Scene>): Drawn {
         val start = SystemClock.elapsedRealtime()
-        while (!sync.isDone && SystemClock.elapsedRealtime() - start < MAX_WAIT_MS) SystemClock.sleep(POLL_MS)
-        // Still waiting: stop the loop rather than spin the launcher until a slow fetch gives up.
-        if (!sync.isDone) ContributionWidget.renderAll(context, ContributionWidget.Motion.Still(loop.first()))
-        log.mark("fetch ${if (sync.isDone) "done" else "still running"}")
-        return PulseClock(sentAt, from, steps = loop.size / PULSE_REPEAT, stepMs = PULSE_REPEAT * frameMs(context))
+        val prepared = ContributionWidget.prepareAll(context, ContributionWidget.Motion.Strip(scenes))
+        return Drawn(label, prepared, scenes, SystemClock.elapsedRealtime() - start)
     }
 
-    /**
-     * Plays [scenes] once at one frame time apiece, as back-to-back strips: tiny at
-     * first so motion starts at once, then as long as the launcher's bitmap cap
-     * allows. Each strip is drawn while the one before it plays and sent the
-     * moment that one ends, so a slow draw only matters if it outlasts a strip.
-     */
-    /** When a [playOnce]'s own frames end, and how many [tail] frames its last strip plays after them. */
-    private class Handoff(val endsAt: Long, val tailFrames: Int)
+    private fun drawn(context: Context, phase: String, strips: List<List<Scene>>) =
+        strips.mapIndexed { i, scenes -> lazy { draw(context, "$phase ${i + 1}/${strips.size}", scenes) } }
 
-    private fun playOnce(
-        context: Context,
-        phase: String,
-        scenes: List<Scene>,
-        log: AnimationLog,
-        tail: List<Scene> = emptyList(),
-        startAt: Long = SystemClock.elapsedRealtime(),
-    ): Handoff {
-        val capacity = ContributionWidget.stripCapacity(context)
-        val strips = buildList {
-            var rest = scenes
-            var step = 0
-            while (rest.isNotEmpty()) {
-                val size = (RAMP.getOrNull(step++) ?: capacity).coerceAtMost(capacity)
-                add(rest.take(size))
-                rest = rest.drop(size)
-            }
+    /**
+     * Sends [strips] back to back at one frame time per frame, the first at
+     * [startAt] (or now) and each later one the moment the one before it runs
+     * out. Each is drawn (and [strips] advanced) while its predecessor plays,
+     * so a slow draw only matters if it outlasts a
+     * strip. Returns false if the launcher refused one as too big; the cap is
+     * learned for next time, and the strip's last frame is left up still.
+     */
+    private fun play(context: Context, strips: Sequence<Lazy<Drawn>>, log: AnimationLog, startAt: Long = 0L): Boolean {
+        val frameMs = frameMs(context)
+        val upcoming = strips.iterator()
+        if (!upcoming.hasNext()) return true
+        fun take(next: Lazy<Drawn>) = (if (next.isInitialized()) "reused" else null).let { reused ->
+            next.value to (reused ?: "drawn in ${next.value.drawMs}ms")
         }
-        if (strips.isEmpty()) return Handoff(SystemClock.elapsedRealtime(), 0)
-        // The last strip carries the tail before its held frames, as far as the bitmap cap allows.
-        val last = strips.last()
-        val tailShown = tail.take((capacity - last.size).coerceAtLeast(0))
-        val shown = strips.dropLast(1) + listOf(last + tailShown)
+        var next = take(upcoming.next())
         var dueAt = maxOf(startAt, SystemClock.elapsedRealtime())
-        var next = draw(context, shown.first())
-        strips.forEachIndexed { i, strip ->
-            val (prepared, drawMs) = next
+        while (true) {
+            val (strip, drawing) = next
             val wait = dueAt - SystemClock.elapsedRealtime()
             if (wait > 0) SystemClock.sleep(wait)
             val sentAt = SystemClock.elapsedRealtime()
-            prepared.publish()
-            val sendMs = SystemClock.elapsedRealtime() - sentAt
-            log.mark("$phase strip ${i + 1}/${strips.size}: ${strip.size} frames, drawn in ${drawMs}ms, sent ${sentAt - dueAt}ms late in ${sendMs}ms")
-            dueAt = sentAt + strip.size * frameMs(context)
-            shown.getOrNull(i + 1)?.let { next = draw(context, it) }
+            val published = strip.prepared.publish()
+            if (published is ContributionWidget.Published.TooBig) {
+                log.mark("${strip.label} too big for the launcher: ${published.reason}")
+                ContributionWidget.renderAll(context, ContributionWidget.Motion.Still(strip.scenes.last()))
+                return false
+            }
+            log.mark("${strip.label}: ${strip.scenes.size} frames, $drawing, sent ${sentAt - dueAt}ms late in ${SystemClock.elapsedRealtime() - sentAt}ms")
+            dueAt = sentAt + strip.scenes.size * frameMs
+            if (!upcoming.hasNext()) break
+            next = take(upcoming.next())
         }
-        // Let the last strip's own frames finish before whatever comes next replaces it.
+        // Let the last strip finish before whatever comes next replaces it.
         val wait = dueAt - SystemClock.elapsedRealtime()
         if (wait > 0) SystemClock.sleep(wait)
-        return Handoff(dueAt, tailShown.size)
+        return true
     }
 
-    private fun draw(context: Context, strip: List<Scene>): Pair<ContributionWidget.Prepared, Long> {
-        val start = SystemClock.elapsedRealtime()
-        val prepared = ContributionWidget.prepareAll(context, ContributionWidget.Motion.Strip(strip, loop = false))
-        return prepared to SystemClock.elapsedRealtime() - start
+    /** Tiny strips first so motion starts at once, then as long as the bitmap cap allows. */
+    private fun <T> ramped(items: List<T>, capacity: Int): List<List<T>> = buildList {
+        var rest = items
+        var step = 0
+        while (rest.isNotEmpty()) {
+            val size = (RAMP.getOrNull(step++) ?: capacity).coerceAtMost(capacity)
+            add(rest.take(size))
+            rest = rest.drop(size)
+        }
     }
-}
 
-/**
- * Timing of a sonar loop sent at [sentAt] that began at step [from] of a
- * [steps]-step pulse, [stepMs] per step: when its pulses end.
- */
-internal class PulseClock(private val sentAt: Long, private val from: Int, private val steps: Int, private val stepMs: Long) {
-    /** The first pulse end at or after [now]. */
-    fun nextEnd(now: Long): Long {
-        val firstEnd = sentAt + (steps - from) * stepMs
-        if (now <= firstEnd) return firstEnd
-        val period = steps * stepMs
-        return firstEnd + (now - firstEnd + period - 1) / period * period
+    /** As few strips as fit [capacity], sized alike so none is a short stub. */
+    private fun <T> evenly(items: List<T>, capacity: Int): List<List<T>> {
+        val count = (items.size + capacity - 1) / capacity
+        return List(count) { i -> items.subList(i * items.size / count, (i + 1) * items.size / count) }
     }
 }

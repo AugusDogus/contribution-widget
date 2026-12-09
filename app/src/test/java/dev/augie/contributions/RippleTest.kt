@@ -14,12 +14,12 @@ class RippleTest {
     @Test
     fun `a wipe starts settled and ends as empty track everywhere, even the farthest cell`() {
         assertTrue(looks(Scene.Wiping(tap, 0f)).all { it == Look.Settled })
-        assertTrue(looks(Scene.Wiping(tap, 1f)).all { it == Look.Track(lit = 0f) })
+        assertTrue(looks(Scene.Wiping(tap, 1f)).all { it == Look.Track })
     }
 
     @Test
     fun `a reveal starts as empty track and ends settled everywhere`() {
-        assertTrue(looks(Scene.Revealing(tap, 0f)).all { it == Look.Track(lit = 0f) })
+        assertTrue(looks(Scene.Revealing(tap, 0f)).all { it == Look.Track })
         assertTrue(looks(Scene.Revealing(tap, 1f)).all { it == Look.Settled })
     }
 
@@ -50,20 +50,56 @@ class RippleTest {
     }
 
     @Test
-    fun `sonar lights only cells near its ring`() {
-        // Halfway through the pulse, the ring is halfway out.
+    fun `a pulse is a hot edge with a cooling trail behind it, on plain track`() {
         val scene = Scene.Waiting(tap, 0.5f)
-        val lit = looks(scene).map { (it as Look.Track).lit }
-        val ring = reach / 2
-        distances.zip(lit).forEach { (d, l) ->
-            if (kotlin.math.abs(d - ring) >= 1.5f) assertEquals(0f, l) else assertTrue(l > 0f)
+        val ring = Ripple.ring(scene, reach)?.radius ?: error("a pulse in progress draws a ring")
+        val looks = looks(scene)
+        distances.zip(looks).forEach { (d, look) ->
+            val behind = ring - d
+            when {
+                behind < 0f || behind >= Ripple.HOT_WIDTH + Ripple.SONAR_TRAIL -> assertEquals(Look.Track, look)
+                behind < Ripple.HOT_WIDTH -> assertEquals(Look.Dithered(Ripple.HOT_DENSITY, heat = 1f), look)
+                else -> assertTrue(look is Look.Dithered && look.heat < 1f)
+            }
         }
-        assertEquals(ring, Ripple.ring(scene, reach)?.radius)
+        // Halfway through, the band is on the grid: track inside, trail, hot edge, track ahead.
+        assertTrue(looks.any { it is Look.Dithered && it.heat < 1f })
+        assertTrue(looks.any { it is Look.Dithered && it.heat == 1f })
+    }
+
+    @Test
+    fun `the trail cools steadily away from the edge`() {
+        val scene = Scene.Waiting(tap, 0.5f)
+        val heats = looks(scene).map { (it as? Look.Dithered)?.heat ?: 0f }
+        val ring = Ripple.ring(scene, reach)?.radius ?: error("a pulse in progress draws a ring")
+        val trail = distances.zip(heats).filter { (d, _) -> ring - d >= Ripple.HOT_WIDTH && ring - d < Ripple.HOT_WIDTH + Ripple.SONAR_TRAIL }
+        assertTrue(trail.size >= 2)
+        assertEquals(trail.map { it.second }.sorted(), trail.map { it.second })
+    }
+
+    @Test
+    fun `a pulse starts and ends as plain track everywhere, so its loop has no seam`() {
+        assertTrue(looks(Scene.Waiting(tap, 0f)).all { it == Look.Track })
+        assertTrue(looks(Scene.Waiting(tap, 0.9999f)).all { it == Look.Track })
     }
 
     @Test
     fun `rest draws no ring, nor does a finished reveal`() {
         assertNull(Ripple.ring(Scene.Rest, reach))
         assertNull(Ripple.ring(Scene.Revealing(tap, 1f), reach))
+    }
+
+    @Test
+    fun `pacing by distance gives a far tap proportionally more frames`() {
+        val near = Ripple.frames(span = 19f, pitchesPerSecond = 38f, frameMs = 33, min = 1, max = 100)
+        val far = Ripple.frames(span = 38f, pitchesPerSecond = 38f, frameMs = 33, min = 1, max = 100)
+        assertEquals(15, near) // half a second
+        assertEquals(30, far) // twice the distance, twice the frames: the same speed
+    }
+
+    @Test
+    fun `pacing stays within its bounds`() {
+        assertEquals(10, Ripple.frames(span = 1f, pitchesPerSecond = 38f, frameMs = 33, min = 10, max = 30))
+        assertEquals(30, Ripple.frames(span = 500f, pitchesPerSecond = 38f, frameMs = 33, min = 10, max = 30))
     }
 }

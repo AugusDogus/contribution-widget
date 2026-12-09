@@ -12,4 +12,6 @@
     <color name="setup_background">#0D171C</color>
     <color name="on_accent">#062026</color>
     <color name="error">#FF9B8F</color>
+    <!-- The sonar's tint: Palette.HOT, the white of every ripple's hot edge. -->
+    <color name="sonar">#F4FDFF</color>
 </resources>

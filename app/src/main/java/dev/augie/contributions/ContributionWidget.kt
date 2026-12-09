@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.SpannableStringBuilder
@@ -16,6 +17,7 @@ import android.view.View
 import android.widget.RemoteViews
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -38,13 +40,20 @@ class ContributionWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_REFRESH -> {
-                val log = AnimationLog(SystemClock.elapsedRealtime())
-                log.mark("tap received")
+                val tappedAt = SystemClock.elapsedRealtime()
                 val zone = intent.getIntExtra(EXTRA_ZONE, -1)
                 val tap = if (zone in TapZones.IDS.indices) TapZones.center(zone) else TapPoint.CENTER
-                // The whole refresh runs here, kept alive past onReceive; see TapRefresh for why not WorkManager.
-                val pending = goAsync()
-                TapRefresh.start(context.applicationContext, tap, log) { pending.finish() }
+                // A short foreground service, so this broadcast ends now and later taps aren't queued behind it.
+                try {
+                    context.startForegroundService(TapService.intent(context, tap, tappedAt))
+                } catch (e: IllegalStateException) {
+                    // Not allowed to start one from here (ForegroundServiceStartNotAllowedException):
+                    // run in this broadcast instead, which queues later taps but still animates.
+                    val log = AnimationLog(tappedAt)
+                    log.mark("foreground service refused (${e.javaClass.simpleName}); running in the broadcast")
+                    val pending = goAsync()
+                    if (!TapRefresh.start(context.applicationContext, tap, log) { pending.finish() }) pending.finish()
+                }
             }
             // "Today" moved: redraw from cache, then catch up.
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
@@ -56,8 +65,32 @@ class ContributionWidget : AppWidgetProvider() {
     }
 
     /** Updates drawn but not yet sent. */
-    class Prepared(private val manager: AppWidgetManager, private val updates: List<Pair<Int, RemoteViews>>) {
-        fun publish() = updates.forEach { (id, views) -> manager.updateAppWidget(id, views) }
+    class Prepared(
+        private val context: Context,
+        private val manager: AppWidgetManager,
+        private val updates: List<Pair<Int, RemoteViews>>,
+    ) {
+        /**
+         * Sends every update. One over the launcher's bitmap cap comes back as
+         * [Published.TooBig], with the real cap learned for next time, rather
+         * than crashing the caller.
+         */
+        fun publish(): Published {
+            for ((id, views) in updates) {
+                try {
+                    manager.updateAppWidget(id, views)
+                } catch (e: IllegalArgumentException) {
+                    if (!BitmapCap.learn(context, e.message)) throw e
+                    return Published.TooBig(e.message.orEmpty())
+                }
+            }
+            return Published.Sent
+        }
+    }
+
+    sealed interface Published {
+        data object Sent : Published
+        data class TooBig(val reason: String) : Published
     }
 
     /** What the graph does in one update. */
@@ -67,12 +100,18 @@ class ContributionWidget : AppWidgetProvider() {
         /**
          * A strip of frames the launcher flips through by itself, one per
          * R.integer.frame_ms (the layout's flip interval). A flipper always
-         * wraps back to its first frame, so a one-shot strip ends with
-         * [HOLD_FRAMES] repeats of its last frame: a successor landing late
-         * holds the picture still instead of rewinding it. A [loop] (the
-         * sonar) wraps on purpose and has none.
+         * wraps back to its first frame, so a strip ends with [HOLD_FRAMES]
+         * repeats of its last frame: a successor landing late holds the
+         * picture still instead of rewinding it.
          */
-        data class Strip(val scenes: List<Scene>, val loop: Boolean) : Motion
+        data class Strip(val scenes: List<Scene>) : Motion
+
+        /**
+         * [base] held still under [sonar] (one whole pulse) looping on its
+         * own until the next update. The sonar's frames are alpha masks
+         * (Graph.Painter.drawSonar), small enough for a pulse to fit one strip.
+         */
+        data class Pulse(val base: Scene, val sonar: List<Scene.Waiting>) : Motion
     }
 
     companion object {
@@ -81,13 +120,12 @@ class ContributionWidget : AppWidgetProvider() {
         private val STALE_AFTER: Duration = Duration.ofHours(2)
 
         /**
-         * About a second of slack at the end of each one-shot strip. A thawed
-         * process can draw its first strips slowly; the old 8 (264ms) wasn't
-         * always enough, and a strip that ran out wrapped back to its start.
-         * Repeats cost views, not bitmaps, and the launcher builds them off its
-         * main thread.
+         * About 400ms of slack at the end of each one-shot strip, for a
+         * successor that lands late; past it the strip wraps back to its start.
+         * Repeats cost no bitmap memory, but each is a view the launcher builds
+         * for every strip, so this stays modest (30 made every strip slower).
          */
-        private const val HOLD_FRAMES = 30
+        private const val HOLD_FRAMES = 12
 
         /** Below this the grid would shrink to specks under a header, so stats move beside it. */
         private const val STACK_MIN_HEIGHT_DP = 140
@@ -95,12 +133,14 @@ class ContributionWidget : AppWidgetProvider() {
         /** More frames per strip than this buys little and keeps big bitmaps alive in the launcher. */
         private const val MAX_STRIP_FRAMES = 24
 
-        /** Share of the launcher's per-update bitmap cap that a strip may use. */
-        private const val STRIP_BUDGET_SHARE = 0.5
+        /** A slow pulse (a far tap on a wide widget) needs about this many; masks are a quarter of a frame. */
+        private const val MAX_SONAR_FRAMES = 60
 
         private enum class Shape { Row, Stacked }
 
-        fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) = prepareAll(context, motion).publish()
+        fun renderAll(context: Context, motion: Motion = Motion.Still(Scene.Rest)) {
+            prepareAll(context, motion).publish()
+        }
 
         /** Refreshes as if the widget's center were tapped: the same animated path as a real tap. */
         fun tapCenter(context: Context) {
@@ -110,30 +150,52 @@ class ContributionWidget : AppWidgetProvider() {
         /** Draws every widget's update for [motion] without sending it, so drawing can run ahead of when it's due. */
         fun prepareAll(context: Context, motion: Motion): Prepared {
             val manager = AppWidgetManager.getInstance(context)
-            return Prepared(manager, prepare(context, manager, ids(context, manager), motion))
+            return Prepared(context, manager, prepare(context, manager, ids(context, manager), motion))
         }
 
         /**
-         * Distinct frames one strip can carry for every placed widget. The
-         * system rejects an update whose bitmaps exceed 1.5 screens of ARGB
-         * pixels (AppWidgetManager), so this stays well under that.
+         * Distinct frames one strip can carry for every placed widget, within
+         * the launcher's bitmap cap (see BitmapCap).
          */
         fun stripCapacity(context: Context): Int {
             val manager = AppWidgetManager.getInstance(context)
-            val metrics = context.resources.displayMetrics
-            val cap = 6.0 * metrics.widthPixels * metrics.heightPixels
             val frameBytes = ids(context, manager).maxOfOrNull { id ->
                 val box = Box.of(context, manager, id, noticeShown = false)
                 4.0 * box.graphWidth * box.graphHeight
             } ?: return MAX_STRIP_FRAMES
-            return (cap * STRIP_BUDGET_SHARE / frameBytes).toInt().coerceIn(1, MAX_STRIP_FRAMES)
+            return (BitmapCap.of(context).usable / frameBytes).toInt().coerceIn(1, MAX_STRIP_FRAMES)
+        }
+
+        /** Sonar masks a [Motion.Pulse] can carry over its base frame for every placed widget. */
+        fun sonarCapacity(context: Context): Int {
+            val manager = AppWidgetManager.getInstance(context)
+            val maskBytes = ids(context, manager).maxOfOrNull { id ->
+                val box = Box.of(context, manager, id, noticeShown = false)
+                box.graphWidth.toDouble() * box.graphHeight
+            } ?: return MAX_SONAR_FRAMES
+            return ((BitmapCap.of(context).usable - 4 * maskBytes) / maskBytes).toInt().coerceIn(1, MAX_SONAR_FRAMES)
+        }
+
+        /**
+         * How far, in grid pitches, a ring from [tap] travels to the farthest
+         * cell, on the widget where that's farthest; null with none placed.
+         */
+        fun reach(context: Context, tap: TapPoint): Float? {
+            val manager = AppWidgetManager.getInstance(context)
+            val density = context.resources.displayMetrics.density
+            return ids(context, manager).maxOfOrNull { id ->
+                val box = Box.of(context, manager, id, noticeShown = false)
+                val placement = Graph.Placement(box.widgetWidth, box.widgetHeight, box.graphLeft, box.graphTop)
+                Graph.Geometry(box.graphWidth.toInt(), box.graphHeight.toInt(), density).reach(placement.x(tap), placement.y(tap))
+            }
         }
 
         private fun ids(context: Context, manager: AppWidgetManager) =
             manager.getAppWidgetIds(ComponentName(context, ContributionWidget::class.java))
 
-        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion) =
-            Prepared(manager, prepare(context, manager, ids, motion)).publish()
+        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion) {
+            Prepared(context, manager, prepare(context, manager, ids, motion)).publish()
+        }
 
         private fun prepare(context: Context, manager: AppWidgetManager, ids: IntArray, motion: Motion): List<Pair<Int, RemoteViews>> {
             if (ids.isEmpty()) return emptyList()
@@ -256,8 +318,8 @@ class ContributionWidget : AppWidgetProvider() {
             val animating = motion !is Motion.Still || motion.scene != Scene.Rest
             if ((history.earliest != null || animating) && box.graphWidth >= 1f && box.graphHeight >= 1f) {
                 val placement = Graph.Placement(box.widgetWidth, box.widgetHeight, box.graphLeft, box.graphTop)
-                val painter = Graph.Painter(history, today, box.graphWidth.toInt(), box.graphHeight.toInt(), density, placement)
-                views.addView(R.id.graph_slot, graphViews(context, motion, painter))
+                val painter = painter(history, today, box.graphWidth.toInt(), box.graphHeight.toInt(), density, placement)
+                for (child in graphViews(context, motion, painter)) views.addView(R.id.graph_slot, child)
             }
 
             // The whole widget refreshes from its center (what TalkBack activates); each tap zone, from itself.
@@ -266,27 +328,65 @@ class ContributionWidget : AppWidgetProvider() {
             return views
         }
 
-        private fun graphViews(context: Context, motion: Motion, painter: Graph.Painter): RemoteViews =
+        /** What a [Graph.Painter] is built from: the same inputs give the same painter. */
+        private data class PainterKey(
+            val history: History,
+            val today: LocalDate,
+            val width: Int,
+            val height: Int,
+            val density: Float,
+            val placement: Graph.Placement,
+        )
+
+        private var lastPainter: Pair<PainterKey, Graph.Painter>? = null
+
+        /**
+         * A painter reused while its inputs hold: every strip of an animation
+         * draws the same grid, and building one (shading, cells, the glow
+         * sprite) cost a phone most of a strip's drawing time.
+         */
+        @Synchronized
+        private fun painter(history: History, today: LocalDate, width: Int, height: Int, density: Float, placement: Graph.Placement): Graph.Painter {
+            val key = PainterKey(history, today, width, height, density, placement)
+            lastPainter?.let { (seen, painter) -> if (seen == key) return painter }
+            return Graph.Painter(history, today, width, height, density, placement).also { lastPainter = key to it }
+        }
+
+        /** The graph slot's children, bottom first. */
+        private fun graphViews(context: Context, motion: Motion, painter: Graph.Painter): List<RemoteViews> =
             when (motion) {
-                is Motion.Still -> RemoteViews(context.packageName, R.layout.graph_still).apply {
-                    setImageViewBitmap(R.id.graph, painter.draw(motion.scene))
-                }
-                is Motion.Strip -> RemoteViews(context.packageName, R.layout.graph_frames).apply {
+                is Motion.Still -> listOf(still(context, painter.draw(motion.scene)))
+                is Motion.Pulse -> listOf(
+                    still(context, painter.draw(motion.base)),
+                    // One pulse that wraps on purpose: no held frames.
+                    RemoteViews(context.packageName, R.layout.graph_frames).apply {
+                        for (mask in FramePool.map(motion.sonar, painter::drawSonar)) {
+                            addView(
+                                R.id.frames,
+                                RemoteViews(context.packageName, R.layout.graph_mask_frame).apply { setImageViewBitmap(R.id.frame, mask) },
+                            )
+                        }
+                    },
+                )
+                is Motion.Strip -> listOf(RemoteViews(context.packageName, R.layout.graph_frames).apply {
                     // A scene listed more than once (a slower step) is drawn once and its Bitmap reused,
                     // which the update's bitmap cache also stores once.
                     val distinct = motion.scenes.distinct()
                     val drawn = distinct.zip(FramePool.map(distinct, painter::draw)).toMap()
                     val frames = motion.scenes.map(drawn::getValue)
                     // Held repeats reuse one Bitmap the same way.
-                    val shown = if (motion.loop) frames else frames + List(HOLD_FRAMES) { frames.last() }
+                    val shown = frames + List(HOLD_FRAMES) { frames.last() }
                     for (bitmap in shown) {
                         addView(
                             R.id.frames,
                             RemoteViews(context.packageName, R.layout.graph_frame).apply { setImageViewBitmap(R.id.frame, bitmap) },
                         )
                     }
-                }
+                })
             }
+
+        private fun still(context: Context, bitmap: Bitmap) =
+            RemoteViews(context.packageName, R.layout.graph_still).apply { setImageViewBitmap(R.id.graph, bitmap) }
 
         /** Distinct request codes keep each zone's intent, and its extra, from overwriting another's. */
         private fun refreshIntent(context: Context, zone: Int?): PendingIntent {

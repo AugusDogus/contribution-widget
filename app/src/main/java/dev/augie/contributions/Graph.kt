@@ -52,6 +52,37 @@ object Graph {
 
     private class Label(val text: String, val x: Float)
 
+    /** Where the grid's cells sit in a graph bitmap of this size. */
+    class Geometry(width: Int, height: Int, density: Float) {
+        val band = if (height >= MIN_HEIGHT_FOR_LABELS_DP * density) LABEL_BAND_DP * density else 0f
+        val pitch: Float
+        val cell: Float
+        val weeks: Int
+        val gridWidth: Float
+        val gridHeight: Float
+        val left: Float
+        val top: Float
+
+        init {
+            val edge = EDGE_DP * density
+            // Seven rows span six pitches plus one cell.
+            pitch = min((height - 2 * edge - band) / (7 - GAP_RATIO), MAX_PITCH_DP * density)
+            val gap = pitch * GAP_RATIO
+            cell = pitch - gap
+            weeks = floor((width - 2 * edge + gap) / pitch).toInt().coerceAtLeast(1)
+            gridWidth = weeks * pitch - gap
+            gridHeight = 7 * pitch - gap
+            left = (width - gridWidth) / 2f
+            // Labels and cells stay together, centered in whatever height is left over.
+            top = band + (height - band - gridHeight) / 2f
+        }
+
+        /** Grid pitches from ([x], [y]) in bitmap pixels to the grid's farthest corner: how far a ring has to go. */
+        fun reach(x: Float, y: Float): Float =
+            listOf(left to top, left + gridWidth to top, left to top + gridHeight, left + gridWidth to top + gridHeight)
+                .maxOf { (cx, cy) -> hypot(cx - x, cy - y) } / pitch
+    }
+
     class Painter(
         history: History,
         today: LocalDate,
@@ -60,12 +91,11 @@ object Graph {
         private val density: Float,
         private val placement: Placement?,
     ) {
-        private val pitch: Float
-        private val cell: Float
-        private val left: Float
-        private val top: Float
-        private val gridWidth: Float
-        private val gridHeight: Float
+        private val geometry = Geometry(width, height, density)
+        private val pitch = geometry.pitch
+        private val cell = geometry.cell
+        private val left = geometry.left
+        private val top = geometry.top
         private val cells: List<Cell>
         private val labels: List<Label>
         private val labelBaseline: Float
@@ -76,19 +106,7 @@ object Graph {
         private val glowInset: Float
 
         init {
-            val edge = EDGE_DP * density
-            val band = if (height >= MIN_HEIGHT_FOR_LABELS_DP * density) LABEL_BAND_DP * density else 0f
-            // Seven rows span six pitches plus one cell.
-            pitch = min((height - 2 * edge - band) / (7 - GAP_RATIO), MAX_PITCH_DP * density)
-            val gap = pitch * GAP_RATIO
-            cell = pitch - gap
-            val weeks = floor((width - 2 * edge + gap) / pitch).toInt().coerceAtLeast(1)
-            gridWidth = weeks * pitch - gap
-            gridHeight = 7 * pitch - gap
-            left = (width - gridWidth) / 2f
-            // Labels and cells stay together, centered in whatever height is left over.
-            top = band + (height - band - gridHeight) / 2f
-
+            val weeks = geometry.weeks
             val thisSunday = today.minusDays((today.dayOfWeek.value % 7).toLong())
             val firstSunday = thisSunday.minusWeeks((weeks - 1).toLong())
             val shading = Shading((0L until 365L).map { history.count(today.minusDays(it)) ?: 0 })
@@ -101,7 +119,7 @@ object Graph {
                 }
             }
             labelBaseline = top - 5f * density
-            labels = if (band > 0f) monthLabels(firstSunday, weeks) else emptyList()
+            labels = if (geometry.band > 0f) monthLabels(firstSunday, weeks) else emptyList()
 
             val blur = cell * 0.35f
             glowInset = blur * 2
@@ -128,8 +146,7 @@ object Graph {
             val tap = scene.tap
             val originX = if (tap != null && placement != null) placement.x(tap) else width / 2f
             val originY = if (tap != null && placement != null) placement.y(tap) else height / 2f
-            val reach = listOf(left to top, left + gridWidth to top, left to top + gridHeight, left + gridWidth to top + gridHeight)
-                .maxOf { (x, y) -> hypot(x - originX, y - originY) } / pitch
+            val reach = geometry.reach(originX, originY)
 
             Ripple.ring(scene, reach)?.let { drawRing(canvas, it, originX, originY) }
             if (scene is Scene.Wiping && scene.progress < TAP_FLASH) drawTapFlash(canvas, scene.progress, originX, originY)
@@ -144,10 +161,7 @@ object Graph {
                 val shade = c.shade
                 when {
                     // No data for this date yet: only the empty track, and only while animating.
-                    shade == null -> if (scene != Scene.Rest) {
-                        val lit = (look as? Look.Track)?.lit ?: 0f
-                        drawTrack(canvas, c, lit, dots)
-                    }
+                    shade == null -> if (scene != Scene.Rest) drawTrack(canvas, c, dots)
                     look == Look.Settled -> {
                         rect.set(c.x, c.y, c.x + cell, c.y + cell)
                         if (shade == Shade.Fourth) canvas.drawBitmap(glow, c.x - glowInset, c.y - glowInset, null)
@@ -162,7 +176,7 @@ object Graph {
                         // Per-dot noise, not a 4x4 Bayer tile: a tile repeats per cell and reads as glyphs.
                         drawDots(canvas, c, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
                     }
-                    look is Look.Track -> drawTrack(canvas, c, look.lit, dots)
+                    look == Look.Track -> drawTrack(canvas, c, dots)
                 }
             }
 
@@ -175,10 +189,34 @@ object Graph {
             return bitmap
         }
 
-        private fun drawTrack(canvas: Canvas, c: Cell, lit: Float, paint: Paint) {
-            paint.color = Palette.mix(Palette.TRACK_DOT, Palette.SONAR_DOT, lit)
-            val track = Dither(TRACK_DENSITY + TRACK_DENSITY * lit, shift = 0)
-            drawDots(canvas, c, paint, track::shows)
+        /**
+         * The sonar's light alone for [scene]: its glow and its hot dithered
+         * band, as an alpha mask the launcher tints white and lays over a
+         * cleared grid. A mask is a quarter of a full frame's bytes, so a whole pulse
+         * fits in one looping strip, which the launcher replays with no
+         * further updates (and so none of their hitches).
+         */
+        fun drawSonar(scene: Scene.Waiting): Bitmap {
+            val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ALPHA_8)
+            val canvas = Canvas(bitmap)
+            val originX = placement?.x(scene.tap) ?: (width / 2f)
+            val originY = placement?.y(scene.tap) ?: (height / 2f)
+            val reach = geometry.reach(originX, originY)
+            Ripple.ring(scene, reach)?.let { drawRing(canvas, it, originX, originY) }
+            val dots = Paint()
+            for (c in cells) {
+                val distance = hypot(c.x + cell / 2 - originX, c.y + cell / 2 - originY) / pitch
+                val look = Ripple.look(scene, distance, reach) as? Look.Dithered ?: continue
+                dots.color = Palette.withAlpha(Palette.HOT, look.heat)
+                // The same per-dot noise as a wipe's or reveal's hot band, so the three read alike.
+                drawDots(canvas, c, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+            }
+            return bitmap
+        }
+
+        private fun drawTrack(canvas: Canvas, c: Cell, paint: Paint) {
+            paint.color = Palette.TRACK_DOT
+            drawDots(canvas, c, paint, Dither(TRACK_DENSITY, shift = 0)::shows)
         }
 
         private fun drawTodayRing(canvas: Canvas, cell: RectF, radius: Float) {
