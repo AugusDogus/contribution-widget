@@ -65,17 +65,29 @@ class ContributionWidget : AppWidgetProvider() {
         data class Still(val scene: Scene) : Motion
 
         /**
-         * A strip of frames the launcher flips through by itself, [intervalMs]
-         * apart, looping. The last frame repeats [hold] more times as slack for
-         * the next update to land before the strip wraps around.
+         * A strip of frames the launcher flips through by itself, one per
+         * R.integer.frame_ms (the layout's flip interval). A flipper always
+         * wraps back to its first frame, so a one-shot strip ends with
+         * [HOLD_FRAMES] repeats of its last frame: a successor landing late
+         * holds the picture still instead of rewinding it. A [loop] (the
+         * sonar) wraps on purpose and has none.
          */
-        data class Strip(val scenes: List<Scene>, val intervalMs: Int, val hold: Int) : Motion
+        data class Strip(val scenes: List<Scene>, val loop: Boolean) : Motion
     }
 
     companion object {
         private const val ACTION_REFRESH = "dev.augie.contributions.REFRESH"
         private const val EXTRA_ZONE = "zone"
         private val STALE_AFTER: Duration = Duration.ofHours(2)
+
+        /**
+         * About a second of slack at the end of each one-shot strip. A thawed
+         * process can draw its first strips slowly; the old 8 (264ms) wasn't
+         * always enough, and a strip that ran out wrapped back to its start.
+         * Repeats cost views, not bitmaps, and the launcher builds them off its
+         * main thread.
+         */
+        private const val HOLD_FRAMES = 30
 
         /** Below this the grid would shrink to specks under a header, so stats move beside it. */
         private const val STACK_MIN_HEIGHT_DP = 140
@@ -260,11 +272,14 @@ class ContributionWidget : AppWidgetProvider() {
                     setImageViewBitmap(R.id.graph, painter.draw(motion.scene))
                 }
                 is Motion.Strip -> RemoteViews(context.packageName, R.layout.graph_frames).apply {
-                    setInt(R.id.frames, "setFlipInterval", motion.intervalMs)
-                    val frames = FramePool.map(motion.scenes, painter::draw)
-                    // Repeats reuse one Bitmap, which the update's bitmap cache stores once.
-                    val held = frames + List(motion.hold) { frames.last() }
-                    for (bitmap in held) {
+                    // A scene listed more than once (a slower step) is drawn once and its Bitmap reused,
+                    // which the update's bitmap cache also stores once.
+                    val distinct = motion.scenes.distinct()
+                    val drawn = distinct.zip(FramePool.map(distinct, painter::draw)).toMap()
+                    val frames = motion.scenes.map(drawn::getValue)
+                    // Held repeats reuse one Bitmap the same way.
+                    val shown = if (motion.loop) frames else frames + List(HOLD_FRAMES) { frames.last() }
+                    for (bitmap in shown) {
                         addView(
                             R.id.frames,
                             RemoteViews(context.packageName, R.layout.graph_frame).apply { setImageViewBitmap(R.id.frame, bitmap) },

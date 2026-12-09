@@ -51,8 +51,8 @@ class RippleTest {
 
     @Test
     fun `sonar lights only cells near its ring`() {
-        // Half a period in (an exact number of ms), the ring is halfway out.
-        val scene = Scene.Waiting(tap, Ripple.SONAR_PERIOD_MS / 2)
+        // Halfway through the pulse, the ring is halfway out.
+        val scene = Scene.Waiting(tap, 0.5f)
         val lit = looks(scene).map { (it as Look.Track).lit }
         val ring = reach / 2
         distances.zip(lit).forEach { (d, l) ->

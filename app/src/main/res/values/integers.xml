@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Time per animation frame. The strip layouts flip at this rate (widgets can't set it in code)
+         and TapRefresh schedules strips by it, so they can't disagree. -->
+    <integer name="frame_ms">33</integer>
+</resources>

@@ -16,7 +16,8 @@ data class TapPoint(val x: Float, val y: Float) {
 sealed interface Scene {
     data object Rest : Scene
     data class Wiping(val tap: TapPoint, val progress: Float) : Scene
-    data class Waiting(val tap: TapPoint, val elapsedMs: Long) : Scene
+    /** [phase] runs 0 until 1 through one sonar pulse. */
+    data class Waiting(val tap: TapPoint, val phase: Float) : Scene
     data class Revealing(val tap: TapPoint, val progress: Float) : Scene
 }
 
@@ -50,8 +51,6 @@ object Ripple {
     const val SETTLE_WIDTH = 4f
 
     const val HOT_DENSITY = 0.7f
-
-    const val SONAR_PERIOD_MS = 550L
 
     /** Pitches either side of a sonar ring that it lights. */
     private const val SONAR_WIDTH = 1.5f
@@ -109,5 +108,5 @@ object Ripple {
     private fun revealRadius(scene: Scene.Revealing, reach: Float) =
         -0.5f + (reach + HOT_WIDTH + SETTLE_WIDTH + 0.5f) * easeOut(scene.progress.coerceIn(0f, 1f))
 
-    private fun sonarPhase(scene: Scene.Waiting) = (scene.elapsedMs % SONAR_PERIOD_MS) / SONAR_PERIOD_MS.toFloat()
+    private fun sonarPhase(scene: Scene.Waiting) = scene.phase.mod(1f)
 }
