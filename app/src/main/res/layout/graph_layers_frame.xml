@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One animation frame as two alpha masks (Graph.Painter.drawMasks) the launcher tints:
+     the accent, white over it, and today's yellow ring when it's showing. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/accent"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitCenter"
+        android:tint="@color/accent"
+        android:tintMode="src_in" />
+
+    <ImageView
+        android:id="@+id/white"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitCenter"
+        android:tint="@color/hot"
+        android:tintMode="src_in" />
+
+    <!-- Padded so its content area is exactly the ring bitmap, where today's cell is. -->
+    <ImageView
+        android:id="@+id/today"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitStart"
+        android:visibility="gone" />
+</FrameLayout>

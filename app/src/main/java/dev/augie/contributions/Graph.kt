@@ -86,8 +86,8 @@ object Graph {
     class Painter(
         history: History,
         today: LocalDate,
-        private val width: Int,
-        private val height: Int,
+        val width: Int,
+        val height: Int,
         private val density: Float,
         private val placement: Placement?,
     ) {
@@ -139,20 +139,65 @@ object Graph {
 
         /** [scene] is a frame of the tap ripple; [Scene.Rest] draws the plain grid. */
         fun draw(scene: Scene = Scene.Rest): Bitmap {
-            val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
+            val bitmap = blank(Bitmap.Config.ARGB_8888)
+            paint(scene, Pen.Full(Canvas(bitmap)), withTodayRing = true)
+            return bitmap
+        }
 
-            // The tap in this bitmap's pixels. It can sit outside the bitmap (a tap on the stats).
+        /** A frame as two alpha masks for the launcher to tint (see [Pen]). */
+        class Masks(val accent: Bitmap, val white: Bitmap)
+
+        /**
+         * [scene] as masks. Today's ring is yellow, neither tint, so it's
+         * left out; [todayRing] lays it over frames where [showsTodayRing].
+         */
+        fun drawMasks(scene: Scene): Masks {
+            val accent = blank(Bitmap.Config.ALPHA_8)
+            val white = blank(Bitmap.Config.ALPHA_8)
+            paint(scene, Pen.Masks(Canvas(accent), Canvas(white)), withTodayRing = false)
+            return Masks(accent, white)
+        }
+
+        /** Today's ring as a small bitmap whose top left goes at ([left], [top]) in the graph. */
+        class TodayRing(val bitmap: Bitmap, val left: Int, val top: Int)
+
+        /** Null once today has a contribution, when the ring isn't drawn. */
+        val todayRing: TodayRing? by lazy {
+            val today = cells.find { it.isToday } ?: return@lazy null
+            if (!pending) return@lazy null
+            val margin = kotlin.math.ceil(density * 1.5f).toInt()
+            val left = floor(today.x).toInt() - margin
+            val top = floor(today.y).toInt() - margin
+            val side = kotlin.math.ceil(cell).toInt() + 2 * margin + 1
+            val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+            val rect = RectF(today.x - left, today.y - top, today.x - left + cell, today.y - top + cell)
+            drawTodayRing(Pen.Full(Canvas(bitmap)), rect, cell * 0.25f)
+            TodayRing(bitmap, left, top)
+        }
+
+        /** Whether today's cell is settled in [scene], so its ring belongs on that frame. */
+        fun showsTodayRing(scene: Scene): Boolean {
+            val today = cells.find { it.isToday } ?: return false
+            val (originX, originY) = origin(scene)
+            val distance = hypot(today.x + cell / 2 - originX, today.y + cell / 2 - originY) / pitch
+            return Ripple.look(scene, distance, geometry.reach(originX, originY)) == Look.Settled
+        }
+
+        private fun blank(config: Bitmap.Config) = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), config)
+
+        /** The tap in this bitmap's pixels. It can sit outside the bitmap (a tap on the stats). */
+        private fun origin(scene: Scene): Pair<Float, Float> {
             val tap = scene.tap
-            val originX = if (tap != null && placement != null) placement.x(tap) else width / 2f
-            val originY = if (tap != null && placement != null) placement.y(tap) else height / 2f
+            return if (tap != null && placement != null) placement.x(tap) to placement.y(tap) else width / 2f to height / 2f
+        }
+
+        private fun paint(scene: Scene, pen: Pen, withTodayRing: Boolean) {
+            val (originX, originY) = origin(scene)
             val reach = geometry.reach(originX, originY)
 
-            Ripple.ring(scene, reach)?.let { drawRing(canvas, it, originX, originY) }
-            if (scene is Scene.Wiping && scene.progress < TAP_FLASH) drawTapFlash(canvas, scene.progress, originX, originY)
+            Ripple.ring(scene, reach)?.let { drawRing(pen, it, originX, originY) }
+            if (scene is Scene.Wiping && scene.progress < TAP_FLASH) drawTapFlash(pen, scene.progress, originX, originY)
 
-            val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-            val dots = Paint()
             val radius = cell * 0.25f
             val rect = RectF()
             for (c in cells) {
@@ -161,73 +206,76 @@ object Graph {
                 val shade = c.shade
                 when {
                     // No data for this date yet: only the empty track, and only while animating.
-                    shade == null -> if (scene != Scene.Rest) drawTrack(canvas, c, dots)
+                    shade == null -> if (scene != Scene.Rest) drawTrack(pen, c)
                     look == Look.Settled -> {
                         rect.set(c.x, c.y, c.x + cell, c.y + cell)
-                        if (shade == Shade.Fourth) canvas.drawBitmap(glow, c.x - glowInset, c.y - glowInset, null)
-                        fill.color = Palette.cell(shade)
-                        canvas.drawRoundRect(rect, radius, radius, fill)
-                        if (c.isToday && pending) drawTodayRing(canvas, rect, radius)
+                        if (shade == Shade.Fourth) {
+                            pen.draw(Palette.ACCENT) { canvas, paint -> canvas.drawBitmap(glow, c.x - glowInset, c.y - glowInset, paint) }
+                        }
+                        pen.draw(Palette.cell(shade)) { canvas, paint ->
+                            paint.isAntiAlias = true
+                            canvas.drawRoundRect(rect, radius, radius, paint)
+                        }
+                        if (withTodayRing && c.isToday && pending) drawTodayRing(pen, rect, radius)
                     }
                     look is Look.Dithered -> {
                         // Sparse dots read fainter than a filled cell, so keep enough alpha to show the shade.
                         val base = if (shade == Shade.None) Palette.TRACK_DOT else Palette.atLeastAlpha(Palette.cell(shade), 0.6f)
-                        dots.color = Palette.mix(base, Palette.HOT, look.heat)
-                        // Per-dot noise, not a 4x4 Bayer tile: a tile repeats per cell and reads as glyphs.
-                        drawDots(canvas, c, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+                        pen.draw(Palette.mix(base, Palette.HOT, look.heat)) { canvas, paint ->
+                            // Per-dot noise, not a 4x4 Bayer tile: a tile repeats per cell and reads as glyphs.
+                            drawDots(canvas, c, paint) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+                        }
                     }
-                    look == Look.Track -> drawTrack(canvas, c, dots)
+                    look == Look.Track -> drawTrack(pen, c)
                 }
             }
 
-            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Palette.FG_3
-                textSize = 10.5f * density
-                typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            pen.draw(Palette.FG_3) { canvas, paint ->
+                paint.isAntiAlias = true
+                paint.textSize = 10.5f * density
+                paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                for (label in labels) canvas.drawText(label.text, label.x, labelBaseline, paint)
             }
-            for (label in labels) canvas.drawText(label.text, label.x, labelBaseline, labelPaint)
-            return bitmap
         }
 
         /**
          * The sonar's light alone for [scene]: its glow and its hot dithered
          * band, as an alpha mask the launcher tints white and lays over a
-         * cleared grid. A mask is a quarter of a full frame's bytes, so a whole pulse
-         * fits in one looping strip, which the launcher replays with no
+         * cleared grid. A mask is a quarter of a full frame's bytes, so a whole
+         * pulse fits in one looping strip, which the launcher replays with no
          * further updates (and so none of their hitches).
          */
         fun drawSonar(scene: Scene.Waiting): Bitmap {
-            val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ALPHA_8)
-            val canvas = Canvas(bitmap)
-            val originX = placement?.x(scene.tap) ?: (width / 2f)
-            val originY = placement?.y(scene.tap) ?: (height / 2f)
+            val bitmap = blank(Bitmap.Config.ALPHA_8)
+            // On an alpha-only canvas a full pen keeps just each color's alpha.
+            val pen = Pen.Full(Canvas(bitmap))
+            val (originX, originY) = origin(scene)
             val reach = geometry.reach(originX, originY)
-            Ripple.ring(scene, reach)?.let { drawRing(canvas, it, originX, originY) }
-            val dots = Paint()
+            Ripple.ring(scene, reach)?.let { drawRing(pen, it, originX, originY) }
             for (c in cells) {
                 val distance = hypot(c.x + cell / 2 - originX, c.y + cell / 2 - originY) / pitch
                 val look = Ripple.look(scene, distance, reach) as? Look.Dithered ?: continue
-                dots.color = Palette.withAlpha(Palette.HOT, look.heat)
-                // The same per-dot noise as a wipe's or reveal's hot band, so the three read alike.
-                drawDots(canvas, c, dots) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+                pen.draw(Palette.withAlpha(Palette.HOT, look.heat)) { canvas, paint ->
+                    // The same per-dot noise as a wipe's or reveal's hot band, so the three read alike.
+                    drawDots(canvas, c, paint) { gx, gy -> noise(gx * 92821 + gy, 5) < look.density }
+                }
             }
             return bitmap
         }
 
-        private fun drawTrack(canvas: Canvas, c: Cell, paint: Paint) {
-            paint.color = Palette.TRACK_DOT
-            drawDots(canvas, c, paint, Dither(TRACK_DENSITY, shift = 0)::shows)
+        private fun drawTrack(pen: Pen, c: Cell) {
+            pen.draw(Palette.TRACK_DOT) { canvas, paint -> drawDots(canvas, c, paint, Dither(TRACK_DENSITY, shift = 0)::shows) }
         }
 
-        private fun drawTodayRing(canvas: Canvas, cell: RectF, radius: Float) {
-            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = density
-                color = Palette.PROGRESS
-            }
+        private fun drawTodayRing(pen: Pen, cell: RectF, radius: Float) {
             val outset = density * 0.5f
-            cell.inset(-outset, -outset)
-            canvas.drawRoundRect(cell, radius + outset, radius + outset, ring)
+            val ring = RectF(cell).apply { inset(-outset, -outset) }
+            pen.draw(Palette.PROGRESS) { canvas, paint ->
+                paint.isAntiAlias = true
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = density
+                canvas.drawRoundRect(ring, radius + outset, radius + outset, paint)
+            }
         }
 
         /** A cell as a [DOTS]x[DOTS] grid of square dots; [shows] takes grid-wide dot coordinates so patterns join up. */
@@ -247,7 +295,7 @@ object Graph {
          * A soft glowing ring around the tap, under the cells: one radial
          * gradient that peaks at the radius, far cheaper than blurring a stroke.
          */
-        private fun drawRing(canvas: Canvas, ring: Ring, x: Float, y: Float) {
+        private fun drawRing(pen: Pen, ring: Ring, x: Float, y: Float) {
             if (ring.radius <= 0f) return
             val tint = when (ring.tint) {
                 Ring.Tint.White -> Palette.HOT
@@ -260,30 +308,27 @@ object Graph {
             val peak = radius / outer
             val color = Palette.withAlpha(tint, ring.alpha * 1.6f)
             val clear = Palette.withAlpha(tint, 0f)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(
-                    x, y, outer,
-                    intArrayOf(clear, clear, color, clear),
-                    floatArrayOf(0f, inner, peak, 1f),
-                    Shader.TileMode.CLAMP,
-                )
+            pen.draw(tint) { canvas, paint ->
+                paint.isAntiAlias = true
+                paint.shader = RadialGradient(x, y, outer, intArrayOf(clear, clear, color, clear), floatArrayOf(0f, inner, peak, 1f), Shader.TileMode.CLAMP)
+                canvas.drawCircle(x, y, outer, paint)
             }
-            canvas.drawCircle(x, y, outer, paint)
         }
 
         /** A brief soft dot where the finger landed, swelling and fading over the wipe's first moments. */
-        private fun drawTapFlash(canvas: Canvas, progress: Float, x: Float, y: Float) {
+        private fun drawTapFlash(pen: Pen, progress: Float, x: Float, y: Float) {
             val t = progress / TAP_FLASH
             val radius = (9f + 12f * t) * density
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(
+            pen.draw(Palette.HOT) { canvas, paint ->
+                paint.isAntiAlias = true
+                paint.shader = RadialGradient(
                     x, y, radius,
                     Palette.withAlpha(Palette.HOT, 0.5f * (1f - t)),
                     Palette.withAlpha(Palette.HOT, 0f),
                     Shader.TileMode.CLAMP,
                 )
+                canvas.drawCircle(x, y, radius, paint)
             }
-            canvas.drawCircle(x, y, radius, paint)
         }
 
         /** A label over each week that opens a month, dropped where it would crowd the next or overflow. */

@@ -130,8 +130,8 @@ class ContributionWidget : AppWidgetProvider() {
         /** Below this the grid would shrink to specks under a header, so stats move beside it. */
         private const val STACK_MIN_HEIGHT_DP = 140
 
-        /** More frames per strip than this buys little and keeps big bitmaps alive in the launcher. */
-        private const val MAX_STRIP_FRAMES = 24
+        /** Enough for the longest wipe (36 frames) in one strip; more keeps big bitmaps alive in the launcher. */
+        private const val MAX_STRIP_FRAMES = 36
 
         /** A slow pulse (a far tap on a wide widget) needs about this many; masks are a quarter of a frame. */
         private const val MAX_SONAR_FRAMES = 60
@@ -155,13 +155,13 @@ class ContributionWidget : AppWidgetProvider() {
 
         /**
          * Distinct frames one strip can carry for every placed widget, within
-         * the launcher's bitmap cap (see BitmapCap).
+         * the launcher's bitmap cap (see BitmapCap). A frame is two alpha masks.
          */
         fun stripCapacity(context: Context): Int {
             val manager = AppWidgetManager.getInstance(context)
             val frameBytes = ids(context, manager).maxOfOrNull { id ->
                 val box = Box.of(context, manager, id, noticeShown = false)
-                4.0 * box.graphWidth * box.graphHeight
+                2.0 * box.graphWidth * box.graphHeight
             } ?: return MAX_STRIP_FRAMES
             return (BitmapCap.of(context).usable / frameBytes).toInt().coerceIn(1, MAX_STRIP_FRAMES)
         }
@@ -368,21 +368,36 @@ class ContributionWidget : AppWidgetProvider() {
                         }
                     },
                 )
-                is Motion.Strip -> listOf(RemoteViews(context.packageName, R.layout.graph_frames).apply {
-                    // A scene listed more than once (a slower step) is drawn once and its Bitmap reused,
-                    // which the update's bitmap cache also stores once.
-                    val distinct = motion.scenes.distinct()
-                    val drawn = distinct.zip(FramePool.map(distinct, painter::draw)).toMap()
-                    val frames = motion.scenes.map(drawn::getValue)
-                    // Held repeats reuse one Bitmap the same way.
-                    val shown = frames + List(HOLD_FRAMES) { frames.last() }
-                    for (bitmap in shown) {
-                        addView(
-                            R.id.frames,
-                            RemoteViews(context.packageName, R.layout.graph_frame).apply { setImageViewBitmap(R.id.frame, bitmap) },
-                        )
-                    }
-                })
+                is Motion.Strip -> listOf(
+                    RemoteViews(context.packageName, R.layout.graph_frames).apply {
+                        // A scene listed more than once is drawn once and its masks reused,
+                        // which the update's bitmap cache also stores once.
+                        val distinct = motion.scenes.distinct()
+                        val drawn = distinct.zip(FramePool.map(distinct, painter::drawMasks)).toMap()
+                        // Held repeats reuse the last frame's masks the same way.
+                        val shown = motion.scenes + List(HOLD_FRAMES) { motion.scenes.last() }
+                        for (scene in shown) addView(R.id.frames, layersFrame(context, painter, scene, drawn.getValue(scene)))
+                    },
+                )
+            }
+
+        /** One frame of a strip: [scene]'s [masks], and today's ring over them when it's settled there. */
+        private fun layersFrame(context: Context, painter: Graph.Painter, scene: Scene, masks: Graph.Painter.Masks) =
+            RemoteViews(context.packageName, R.layout.graph_layers_frame).apply {
+                setImageViewBitmap(R.id.accent, masks.accent)
+                setImageViewBitmap(R.id.white, masks.white)
+                val ring = painter.todayRing
+                if (ring != null && painter.showsTodayRing(scene)) {
+                    setImageViewBitmap(R.id.today, ring.bitmap)
+                    setViewPadding(
+                        R.id.today,
+                        ring.left,
+                        ring.top,
+                        painter.width - ring.left - ring.bitmap.width,
+                        painter.height - ring.top - ring.bitmap.height,
+                    )
+                    setViewVisibility(R.id.today, View.VISIBLE)
+                }
             }
 
         private fun still(context: Context, bitmap: Bitmap) =

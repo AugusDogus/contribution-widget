@@ -29,8 +29,11 @@ object TapRefresh {
     /** For reach when no widget is placed to measure (it can't be seen then anyway). */
     private const val FALLBACK_REACH = 20f
 
-    /** Strip sizes before the bitmap cap takes over: tiny first, so the first frame lands at once. */
-    private val RAMP = listOf(3, 6)
+    /**
+     * Strip sizes before the bitmap cap takes over: a tiny first strip, so
+     * the first frame lands at once, then the rest of the phase in one.
+     */
+    private val RAMP = listOf(3)
 
     private const val POLL_MS = 50L
 
@@ -132,7 +135,9 @@ object TapRefresh {
         // The reveal starts as a pulse ends: cut mid-ring, it looks like the animation restarting.
         val elapsed = SystemClock.elapsedRealtime() - pulseFrom
         val revealAt = pulseFrom + (elapsed + periodMs - 1) / periodMs * periodMs
-        val reveal = List(REVEAL_FRAMES) { Scene.Revealing(tap, it / REVEAL_FRAMES.toFloat()) }
+        // A frame or two shorter beats a hand-off mid-reveal, but not by much.
+        val revealFrames = if (capacity >= REVEAL_FRAMES - 4) REVEAL_FRAMES.coerceAtMost(capacity) else REVEAL_FRAMES
+        val reveal = List(revealFrames) { Scene.Revealing(tap, it / revealFrames.toFloat()) }
         play(context, drawn(context, "reveal", evenly(reveal, capacity)).asSequence(), log, startAt = revealAt)
         ContributionWidget.renderAll(context)
         log.mark("rest")
