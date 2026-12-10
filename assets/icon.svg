@@ -1,4 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#c026d3"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">CW</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
+  <rect x="18" y="18" width="72" height="72" rx="16" fill="#0D171C"/>
+  <rect x="36" y="36" width="10" height="10" fill="#8FE3F0" fill-opacity="0.24"/>
+  <rect x="49" y="36" width="10" height="10" fill="#8FE3F0" fill-opacity="0.46"/>
+  <rect x="62" y="36" width="10" height="10" fill="#8FE3F0" fill-opacity="0.72"/>
+  <rect x="36" y="49" width="10" height="10" fill="#8FE3F0" fill-opacity="0.46"/>
+  <rect x="49" y="49" width="10" height="10" fill="#8FE3F0" fill-opacity="0.72"/>
+  <rect x="62" y="49" width="10" height="10" fill="#8FE3F0"/>
+  <rect x="36" y="62" width="10" height="10" fill="#8FE3F0" fill-opacity="0.72"/>
+  <rect x="49" y="62" width="10" height="10" fill="#8FE3F0"/>
+  <rect x="62" y="62" width="10" height="10" fill="#8FE3F0"/>
 </svg>
